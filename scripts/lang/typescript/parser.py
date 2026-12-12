@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-import tree_sitter_typescript as _tst
-from tree_sitter import Language as _TsLanguage
-from tree_sitter import Node, Parser as _TsParser
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tree_sitter import Language as _TsLanguage
+    from tree_sitter import Node
 
 from ..interface import BindingPayload, Entity, FileResult, ImportedName, UsePayload
 from ..purpose import infer_purpose
@@ -12,8 +15,20 @@ from .symbols import module_bindings, module_names, use_sites
 from .validation import validation_evidence
 
 
-_TS_LANG = _TsLanguage(_tst.language_typescript())
-_TSX_LANG = _TsLanguage(_tst.language_tsx())
+@lru_cache(maxsize=1)
+def _ts_lang() -> _TsLanguage:
+    import tree_sitter_typescript as _tst
+    from tree_sitter import Language as _TsLanguage
+
+    return _TsLanguage(_tst.language_typescript())
+
+
+@lru_cache(maxsize=1)
+def _tsx_lang() -> _TsLanguage:
+    import tree_sitter_typescript as _tst
+    from tree_sitter import Language as _TsLanguage
+
+    return _TsLanguage(_tst.language_tsx())
 
 
 def _node_text(node: Node | None) -> str:
@@ -298,7 +313,9 @@ def typescript_use_positions(path: str, content: str) -> list[UsePayload]:
     A build keeps only the uses that can name another file; this is the full list, computed
     when a query first needs positions.
     """
-    language = _TSX_LANG if path.endswith(".tsx") or is_javascript_file(path) else _TS_LANG
+    from tree_sitter import Parser as _TsParser
+
+    language = _tsx_lang() if path.endswith(".tsx") or is_javascript_file(path) else _ts_lang()
     root = _TsParser(language).parse(content.encode("utf-8")).root_node
     return _use_sites(root, module_bindings(root), language, full=True)
 
@@ -309,7 +326,9 @@ def parse_typescript_treesitter(
     """Parse a TypeScript file using tree-sitter for precise entity extraction."""
     # JavaScript may hold JSX in any of its extensions; the TSX grammar reads both.
     is_javascript = is_javascript_file(path)
-    lang = _TSX_LANG if path.endswith(".tsx") or is_javascript else _TS_LANG
+    from tree_sitter import Parser as _TsParser
+
+    lang = _tsx_lang() if path.endswith(".tsx") or is_javascript else _ts_lang()
     parser = _TsParser(lang)
     tree = parser.parse(content.encode("utf-8"))
     root = tree.root_node

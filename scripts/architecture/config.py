@@ -76,9 +76,115 @@ class TargetEntry:
 
 
 @dataclass(frozen=True)
+class ModuleConfig:
+    id: str
+    root: str
+    globs: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    closed: bool = False
+
+
+@dataclass(frozen=True)
+class PinConfig:
+    file: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class LayerRankConfig:
+    id: str
+    rank: int
+    paths: tuple[str, ...] = ()
+    pins: tuple[PinConfig, ...] = ()
+    ports_in: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LayerGroupConfig:
+    part: str = ""
+    module: str = ""
+    strict_downward: bool = False
+    composition_roots: tuple[str, ...] = ()
+    ranks: tuple[LayerRankConfig, ...] = ()
+
+
+@dataclass(frozen=True)
+class AllowRuleConfig:
+    id: str
+    from_selectors: tuple[str, ...]
+    to_selectors: tuple[str, ...]
+    kinds: tuple[str, ...] = ("import", "type", "re-export")
+    include_tests: bool = False
+
+
+@dataclass(frozen=True)
+class ForbidRuleConfig:
+    id: str
+    from_selectors: tuple[str, ...]
+    to_selectors: tuple[str, ...]
+    bidirectional: bool = False
+    include_type_only: bool = False
+    reason: str = ""
+    use_instead: tuple[str, ...] = ()
+    except_pairs: tuple[tuple[str, str], ...] = ()
+    include_tests: bool = False
+
+
+@dataclass(frozen=True)
+class AcyclicRuleConfig:
+    id: str
+    scope: str = "modules"   # modules | layers | files
+    targets: tuple[str, ...] = ("*",)
+    part: str = ""
+    globs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PublicExportsConfig:
+    module: str
+    entrypoints: tuple[str, ...] = ()
+    auto_from_manifest: bool = True
+    allow_internal_within_module: bool = True
+
+
+@dataclass(frozen=True)
+class RequiredEdgeConfig:
+    id: str
+    from_pattern: str
+    must_import: str
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class RatchetConfig:
+    baseline_file: str = ".wingbox/baseline.sexp"
+    mode: str = "strict-shrink"   # off | baseline | strict-shrink
+    fail_on_expired: bool = True
+    auto_prune_on_update: bool = True
+    require_reason_on_add: bool = True
+
+
+@dataclass(frozen=True)
+class ArchConfig:
+    default_policy: str = "open"   # open | closed
+    check_type_only: bool = True
+    tests: tuple[str, ...] = ()
+    modules: tuple[ModuleConfig, ...] = ()
+    layers: tuple[LayerGroupConfig, ...] = ()
+    allow: tuple[AllowRuleConfig, ...] = ()
+    forbid: tuple[ForbidRuleConfig, ...] = ()
+    acyclic: tuple[AcyclicRuleConfig, ...] = ()
+    public_exports: tuple[PublicExportsConfig, ...] = ()
+    required: tuple[RequiredEdgeConfig, ...] = ()
+    ratchet: RatchetConfig = RatchetConfig()
+
+
+@dataclass(frozen=True)
 class ConfigOk:
     parts: tuple[PartConfig, ...]
     note: str = ""   # one line for the reader, when the file was read in a way it does not say itself
+    version: int = 1
+    arch: Optional[ArchConfig] = None
 
 
 NO_PARTS_NOTE = f"{CONFIG_FILE} declares no parts: the whole repository is one undetermined part"
@@ -143,10 +249,19 @@ def parse_config(text: str, library: Library) -> ConfigResult:
     data = {} if data is None else data
     if not isinstance(data, dict):
         return ConfigErr(f"{CONFIG_FILE} line 1: expected a mapping with `parts`")
+    raw_version = data.get("version", 1)
+    if not isinstance(raw_version, int) or isinstance(raw_version, bool) or raw_version not in (1, 2):
+        return ConfigErr(f"{CONFIG_FILE} line {lines.get(('version',), 1)}: `version` must be 1 or 2")
+    arch_cfg: Optional[ArchConfig] = None
+    if data.get("arch") is not None:
+        parsed_arch = _parse_arch(data["arch"], lines)
+        if isinstance(parsed_arch, str):
+            return ConfigErr(parsed_arch)
+        arch_cfg = parsed_arch
     if data.get("parts") in (None, {}):
         # A small repository: 0.6.0 to 0.8.0 wrote `parts:` with no entry. Nothing is declared, so nothing is checked.
         empty = PartConfig(path=".", style=UNDETERMINED, level="", layers=(), routing_root=(), declared=())
-        return ConfigOk((empty,), note=NO_PARTS_NOTE)
+        return ConfigOk((empty,), note="" if arch_cfg is not None else NO_PARTS_NOTE, version=raw_version, arch=arch_cfg)
     if not isinstance(data["parts"], dict):
         return ConfigErr(f"{CONFIG_FILE} line {lines.get(('parts',), 1)}: `parts` must map each part folder to its style")
     known = {style.id for style in library.styles} | {alias for style in library.styles for alias in style.aliases}
@@ -212,7 +327,323 @@ def parse_config(text: str, library: Library) -> ConfigResult:
             ),
             order=order,
         ))
-    return ConfigOk(tuple(parts))
+    return ConfigOk(tuple(parts), version=raw_version, arch=arch_cfg)
+
+
+def _str_list(value: Any, where: str) -> tuple[str, ...] | str:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return tuple(value)
+    return f"{where}: must be a string or a list of strings"
+
+
+def _parse_arch(raw: Any, lines: dict[tuple[str, ...], int]) -> ArchConfig | str:
+    """Validate and parse the top-level `arch:` schema v2 block."""
+    base_line = lines.get(("arch",), 1)
+    where = f"{CONFIG_FILE} line {base_line}: arch"
+    if not isinstance(raw, dict):
+        return f"{where}: must be a mapping"
+
+    default_policy = raw.get("default_policy", "open")
+    if default_policy not in ("open", "closed"):
+        return f"{where}.default_policy: must be 'open' or 'closed'"
+
+    check_type_only = raw.get("check_type_only", True)
+    if not isinstance(check_type_only, bool):
+        return f"{where}.check_type_only: must be a boolean"
+
+    tests = _str_list(raw.get("tests"), f"{where}.tests")
+    if isinstance(tests, str):
+        return tests
+
+    # 1. modules
+    modules: list[ModuleConfig] = []
+    seen_modules: set[str] = set()
+    raw_modules = raw.get("modules") or []
+    if not isinstance(raw_modules, list):
+        return f"{where}.modules: must be a list"
+    for idx, item in enumerate(raw_modules):
+        mw = f"{where}.modules[{idx}]"
+        if not isinstance(item, dict):
+            return f"{mw}: must be a mapping"
+        mid = item.get("id")
+        mroot = item.get("root", ".")
+        if not isinstance(mid, str) or not mid.strip():
+            return f"{mw}: `id` must be a non-empty string"
+        if mid in seen_modules:
+            return f"{mw}: duplicate module id {mid!r}"
+        if not isinstance(mroot, str) or mroot.startswith("/") or ".." in mroot.split("/"):
+            return f"{mw}: `root` must be a repository-relative folder"
+        globs = _str_list(item.get("globs"), f"{mw}.globs")
+        if isinstance(globs, str):
+            return globs
+        tags = _str_list(item.get("tags"), f"{mw}.tags")
+        if isinstance(tags, str):
+            return tags
+        closed = item.get("closed", False)
+        if not isinstance(closed, bool):
+            return f"{mw}.closed: must be a boolean"
+        seen_modules.add(mid)
+        modules.append(ModuleConfig(id=mid, root=mroot.strip("/") or ".", globs=globs, tags=tags, closed=closed))
+
+    # 2. layers
+    layer_groups: list[LayerGroupConfig] = []
+    raw_layers = raw.get("layers") or []
+    if not isinstance(raw_layers, list):
+        return f"{where}.layers: must be a list"
+    for idx, item in enumerate(raw_layers):
+        lw = f"{where}.layers[{idx}]"
+        if not isinstance(item, dict):
+            return f"{lw}: must be a mapping"
+        part = item.get("part", "")
+        module = item.get("module", "")
+        if not isinstance(part, str) or not isinstance(module, str):
+            return f"{lw}: `part` and `module` must be strings"
+        strict_downward = item.get("strict_downward", False)
+        if not isinstance(strict_downward, bool):
+            return f"{lw}.strict_downward: must be a boolean"
+        comp_roots = _str_list(item.get("composition_roots"), f"{lw}.composition_roots")
+        if isinstance(comp_roots, str):
+            return comp_roots
+        raw_ranks = item.get("ranks") or []
+        if not isinstance(raw_ranks, list):
+            return f"{lw}.ranks: must be a list"
+        ranks: list[LayerRankConfig] = []
+        for ridx, ritem in enumerate(raw_ranks):
+            rw = f"{lw}.ranks[{ridx}]"
+            if not isinstance(ritem, dict):
+                return f"{rw}: must be a mapping"
+            rid = ritem.get("id")
+            if not isinstance(rid, str) or not rid.strip():
+                return f"{rw}: `id` must be a non-empty string"
+            rrank = ritem.get("rank", ridx)
+            if not isinstance(rrank, int) or isinstance(rrank, bool):
+                return f"{rw}: `rank` must be an integer"
+            rpaths = _str_list(ritem.get("paths"), f"{rw}.paths")
+            if isinstance(rpaths, str):
+                return rpaths
+            ports_in = _str_list(ritem.get("ports_in"), f"{rw}.ports_in")
+            if isinstance(ports_in, str):
+                return ports_in
+            raw_pins = ritem.get("pins") or []
+            if not isinstance(raw_pins, list):
+                return f"{rw}.pins: must be a list"
+            pins: list[PinConfig] = []
+            for pidx, pitem in enumerate(raw_pins):
+                pw = f"{rw}.pins[{pidx}]"
+                if not isinstance(pitem, dict):
+                    return f"{pw}: must be a mapping with `file` and `reason`"
+                pfile = pitem.get("file")
+                preason = pitem.get("reason")
+                if not isinstance(pfile, str) or not pfile.strip():
+                    return f"{pw}: `file` must be a non-empty string"
+                if not isinstance(preason, str) or not preason.strip():
+                    return f"{pw}: `reason` is mandatory for single-file pins"
+                pins.append(PinConfig(file=pfile.strip("/"), reason=preason.strip()))
+            ranks.append(LayerRankConfig(id=rid, rank=rrank, paths=rpaths, pins=tuple(pins), ports_in=ports_in))
+        layer_groups.append(LayerGroupConfig(
+            part=part.strip("/") or ("." if part == "." else ""),
+            module=module,
+            strict_downward=strict_downward,
+            composition_roots=comp_roots,
+            ranks=tuple(ranks),
+        ))
+
+    # 3. allow
+    allow_rules: list[AllowRuleConfig] = []
+    raw_allow = raw.get("allow") or []
+    if not isinstance(raw_allow, list):
+        return f"{where}.allow: must be a list"
+    for idx, item in enumerate(raw_allow):
+        aw = f"{where}.allow[{idx}]"
+        if not isinstance(item, dict):
+            return f"{aw}: must be a mapping"
+        aid = item.get("id") or f"allow-{idx}"
+        if not isinstance(aid, str) or not aid.strip():
+            return f"{aw}: `id` must be a non-empty string"
+        from_sel = _str_list(item.get("from"), f"{aw}.from")
+        if isinstance(from_sel, str):
+            return from_sel
+        to_sel = _str_list(item.get("to"), f"{aw}.to")
+        if isinstance(to_sel, str):
+            return to_sel
+        if not from_sel or not to_sel:
+            return f"{aw}: `from` and `to` must be non-empty"
+        kinds = _str_list(item.get("kinds"), f"{aw}.kinds") if item.get("kinds") is not None else ("import", "type", "re-export")
+        if isinstance(kinds, str):
+            return kinds
+        include_tests = item.get("include_tests", False)
+        if not isinstance(include_tests, bool):
+            return f"{aw}.include_tests: must be a boolean"
+        allow_rules.append(AllowRuleConfig(
+            id=aid, from_selectors=from_sel, to_selectors=to_sel, kinds=kinds, include_tests=include_tests,
+        ))
+
+    # 4. forbid
+    forbid_rules: list[ForbidRuleConfig] = []
+    raw_forbid = raw.get("forbid") or []
+    if not isinstance(raw_forbid, list):
+        return f"{where}.forbid: must be a list"
+    for idx, item in enumerate(raw_forbid):
+        fw = f"{where}.forbid[{idx}]"
+        if not isinstance(item, dict):
+            return f"{fw}: must be a mapping"
+        fid = item.get("id") or f"forbid-{idx}"
+        if not isinstance(fid, str) or not fid.strip():
+            return f"{fw}: `id` must be a non-empty string"
+        from_sel = _str_list(item.get("from"), f"{fw}.from")
+        if isinstance(from_sel, str):
+            return from_sel
+        to_sel = _str_list(item.get("to"), f"{fw}.to")
+        if isinstance(to_sel, str):
+            return to_sel
+        if not from_sel or not to_sel:
+            return f"{fw}: `from` and `to` must be non-empty"
+        bidir = item.get("bidirectional", False)
+        if not isinstance(bidir, bool):
+            return f"{fw}.bidirectional: must be a boolean"
+        inc_type = item.get("include_type_only", False)
+        if not isinstance(inc_type, bool):
+            return f"{fw}.include_type_only: must be a boolean"
+        reason = item.get("reason", "")
+        if not isinstance(reason, str):
+            return f"{fw}.reason: must be a string"
+        use_instead = _str_list(item.get("use_instead"), f"{fw}.use_instead")
+        if isinstance(use_instead, str):
+            return use_instead
+        include_tests = item.get("include_tests", False)
+        if not isinstance(include_tests, bool):
+            return f"{fw}.include_tests: must be a boolean"
+        except_pairs: list[tuple[str, str]] = []
+        raw_except = item.get("except") or []
+        if not isinstance(raw_except, list):
+            return f"{fw}.except: must be a list"
+        for eidx, eitem in enumerate(raw_except):
+            if isinstance(eitem, dict) and isinstance(eitem.get("from"), str) and isinstance(eitem.get("to"), str):
+                except_pairs.append((eitem["from"], eitem["to"]))
+            else:
+                return f"{fw}.except[{eidx}]: must be {{from: <selector>, to: <selector>}}"
+        forbid_rules.append(ForbidRuleConfig(
+            id=fid, from_selectors=from_sel, to_selectors=to_sel, bidirectional=bidir,
+            include_type_only=inc_type, reason=reason, use_instead=use_instead,
+            except_pairs=tuple(except_pairs), include_tests=include_tests,
+        ))
+
+    # 5. acyclic
+    acyclic_rules: list[AcyclicRuleConfig] = []
+    raw_acyclic = raw.get("acyclic") or []
+    if not isinstance(raw_acyclic, list):
+        return f"{where}.acyclic: must be a list"
+    for idx, item in enumerate(raw_acyclic):
+        cw = f"{where}.acyclic[{idx}]"
+        if not isinstance(item, dict):
+            return f"{cw}: must be a mapping"
+        cid = item.get("id") or f"acyclic-{idx}"
+        if not isinstance(cid, str) or not cid.strip():
+            return f"{cw}: `id` must be a non-empty string"
+        scope = item.get("scope", "modules")
+        if scope not in ("modules", "layers", "files"):
+            return f"{cw}.scope: must be 'modules', 'layers', or 'files'"
+        targets = _str_list(item.get("targets"), f"{cw}.targets") if item.get("targets") is not None else ("*",)
+        if isinstance(targets, str):
+            return targets
+        part = item.get("part", "")
+        if not isinstance(part, str):
+            return f"{cw}.part: must be a string"
+        globs = _str_list(item.get("globs"), f"{cw}.globs")
+        if isinstance(globs, str):
+            return globs
+        acyclic_rules.append(AcyclicRuleConfig(id=cid, scope=scope, targets=targets, part=part, globs=globs))
+
+    # 6. public_exports
+    public_exports: list[PublicExportsConfig] = []
+    raw_pub = raw.get("public_exports") or []
+    if not isinstance(raw_pub, list):
+        return f"{where}.public_exports: must be a list"
+    for idx, item in enumerate(raw_pub):
+        pw = f"{where}.public_exports[{idx}]"
+        if not isinstance(item, dict):
+            return f"{pw}: must be a mapping"
+        mod = item.get("module")
+        if not isinstance(mod, str) or not mod.strip():
+            return f"{pw}: `module` must be a non-empty string"
+        entrypoints = _str_list(item.get("entrypoints"), f"{pw}.entrypoints")
+        if isinstance(entrypoints, str):
+            return entrypoints
+        auto_manifest = item.get("auto_from_manifest", True)
+        if not isinstance(auto_manifest, bool):
+            return f"{pw}.auto_from_manifest: must be a boolean"
+        allow_internal = item.get("allow_internal_within_module", True)
+        if not isinstance(allow_internal, bool):
+            return f"{pw}.allow_internal_within_module: must be a boolean"
+        public_exports.append(PublicExportsConfig(
+            module=mod, entrypoints=entrypoints, auto_from_manifest=auto_manifest,
+            allow_internal_within_module=allow_internal,
+        ))
+
+    # 7. required
+    required_edges: list[RequiredEdgeConfig] = []
+    raw_req = raw.get("required") or []
+    if not isinstance(raw_req, list):
+        return f"{where}.required: must be a list"
+    for idx, item in enumerate(raw_req):
+        qw = f"{where}.required[{idx}]"
+        if not isinstance(item, dict):
+            return f"{qw}: must be a mapping"
+        qid = item.get("id") or f"required-{idx}"
+        qfrom = item.get("from")
+        qmust = item.get("must_import")
+        qreason = item.get("reason", "")
+        if not isinstance(qid, str) or not qid.strip():
+            return f"{qw}: `id` must be a non-empty string"
+        if not isinstance(qfrom, str) or not qfrom.strip():
+            return f"{qw}: `from` must be a non-empty string"
+        if not isinstance(qmust, str) or not qmust.strip():
+            return f"{qw}: `must_import` must be a non-empty string"
+        if not isinstance(qreason, str):
+            return f"{qw}.reason: must be a string"
+        required_edges.append(RequiredEdgeConfig(id=qid, from_pattern=qfrom, must_import=qmust, reason=qreason))
+
+    # 8. ratchet
+    ratchet = RatchetConfig()
+    if raw.get("ratchet") is not None:
+        raw_r = raw["ratchet"]
+        rw = f"{where}.ratchet"
+        if not isinstance(raw_r, dict):
+            return f"{rw}: must be a mapping"
+        bfile = raw_r.get("baseline_file", ".wingbox/baseline.sexp")
+        if not isinstance(bfile, str) or not bfile.strip():
+            return f"{rw}.baseline_file: must be a non-empty string"
+        rmode = raw_r.get("mode", "strict-shrink")
+        if rmode not in ("off", "baseline", "strict-shrink"):
+            return f"{rw}.mode: must be 'off', 'baseline', or 'strict-shrink'"
+        for bkey in ("fail_on_expired", "auto_prune_on_update", "require_reason_on_add"):
+            if bkey in raw_r and not isinstance(raw_r[bkey], bool):
+                return f"{rw}.{bkey}: must be a boolean"
+        ratchet = RatchetConfig(
+            baseline_file=bfile,
+            mode=rmode,
+            fail_on_expired=raw_r.get("fail_on_expired", True),
+            auto_prune_on_update=raw_r.get("auto_prune_on_update", True),
+            require_reason_on_add=raw_r.get("require_reason_on_add", True),
+        )
+
+    return ArchConfig(
+        default_policy=default_policy,
+        check_type_only=check_type_only,
+        tests=tests,
+        modules=tuple(modules),
+        layers=tuple(layer_groups),
+        allow=tuple(allow_rules),
+        forbid=tuple(forbid_rules),
+        acyclic=tuple(acyclic_rules),
+        public_exports=tuple(public_exports),
+        required=tuple(required_edges),
+        ratchet=ratchet,
+    )
 
 
 def _key_lines(node: Any) -> dict[tuple[str, ...], int]:
@@ -221,7 +652,10 @@ def _key_lines(node: Any) -> dict[tuple[str, ...], int]:
     if node is None or not hasattr(node, "value") or not isinstance(node.value, list):
         return lines
     for key, value in node.value if node.tag.endswith(":map") else ():
-        if getattr(key, "value", None) == "parts":
+        kval = getattr(key, "value", None)
+        if kval in ("version", "arch"):
+            lines[(str(kval),)] = key.start_mark.line + 1
+        elif kval == "parts":
             lines[("parts",)] = key.start_mark.line + 1
             if value.tag.endswith(":map"):
                 for part_key, _entry in value.value:
@@ -367,14 +801,127 @@ def with_header(text: str, library: Library, generated: str) -> str:
     return "\n".join([*config_header(library, generated), *lines[start:]])
 
 
+def render_arch_config(arch: ArchConfig) -> list[str]:
+    """Render the formal `arch:` section as deterministic YAML lines."""
+    lines: list[str] = [
+        "arch:",
+        f"  default_policy: {arch.default_policy}",
+        f"  check_type_only: {'true' if arch.check_type_only else 'false'}",
+    ]
+    if arch.tests:
+        lines.append(f"  tests: {_flow(arch.tests)}")
+    if arch.modules:
+        lines.append("  modules:")
+        for mod in arch.modules:
+            lines.append(f"    - id: {_quote(mod.id)}")
+            lines.append(f"      root: {_quote(mod.root)}")
+            if mod.globs:
+                lines.append(f"      globs: {_flow(mod.globs)}")
+            if mod.tags:
+                lines.append(f"      tags: {_flow(mod.tags)}")
+            if mod.closed:
+                lines.append("      closed: true")
+    if arch.layers:
+        lines.append("  layers:")
+        for group in arch.layers:
+            header_key = f"part: {_quote(group.part)}" if group.part else f"module: {_quote(group.module)}"
+            lines.append(f"    - {header_key}")
+            if group.part and group.module:
+                lines.append(f"      module: {_quote(group.module)}")
+            lines.append(f"      strict_downward: {'true' if group.strict_downward else 'false'}")
+            if group.composition_roots:
+                lines.append(f"      composition_roots: {_flow(group.composition_roots)}")
+            if group.ranks:
+                lines.append("      ranks:")
+                for rank in group.ranks:
+                    lines.append(f"        - id: {_quote(rank.id)}")
+                    lines.append(f"          rank: {rank.rank}")
+                    if rank.paths:
+                        lines.append(f"          paths: {_flow(rank.paths)}")
+                    if rank.ports_in:
+                        lines.append(f"          ports_in: {_flow(rank.ports_in)}")
+                    if rank.pins:
+                        lines.append("          pins:")
+                        for pin in rank.pins:
+                            lines.append(f"            - file: {_quote(pin.file)}")
+                            lines.append(f"              reason: {_quote(pin.reason)}")
+    if arch.allow:
+        lines.append("  allow:")
+        for rule in arch.allow:
+            lines.append(f"    - id: {_quote(rule.id)}")
+            lines.append(f"      from: {_flow(rule.from_selectors)}")
+            lines.append(f"      to: {_flow(rule.to_selectors)}")
+            if rule.kinds != ("import", "type", "re-export"):
+                lines.append(f"      kinds: {_flow(rule.kinds)}")
+            if rule.include_tests:
+                lines.append("      include_tests: true")
+    if arch.forbid:
+        lines.append("  forbid:")
+        for rule in arch.forbid:
+            lines.append(f"    - id: {_quote(rule.id)}")
+            lines.append(f"      from: {_flow(rule.from_selectors)}")
+            lines.append(f"      to: {_flow(rule.to_selectors)}")
+            if rule.bidirectional:
+                lines.append("      bidirectional: true")
+            if rule.include_type_only:
+                lines.append("      include_type_only: true")
+            if rule.reason:
+                lines.append(f"      reason: {_quote(rule.reason)}")
+            if rule.use_instead:
+                lines.append(f"      use_instead: {_flow(rule.use_instead)}")
+            if rule.except_pairs:
+                lines.append("      except:")
+                for src, tgt in rule.except_pairs:
+                    lines.append(f"        - {{from: {_quote(src)}, to: {_quote(tgt)}}}")
+            if rule.include_tests:
+                lines.append("      include_tests: true")
+    if arch.acyclic:
+        lines.append("  acyclic:")
+        for rule in arch.acyclic:
+            lines.append(f"    - id: {_quote(rule.id)}")
+            lines.append(f"      scope: {rule.scope}")
+            if rule.scope == "modules" and rule.targets:
+                lines.append(f"      targets: {_flow(rule.targets)}")
+            if rule.part:
+                lines.append(f"      part: {_quote(rule.part)}")
+            if rule.globs:
+                lines.append(f"      globs: {_flow(rule.globs)}")
+    if arch.public_exports:
+        lines.append("  public_exports:")
+        for pub in arch.public_exports:
+            lines.append(f"    - module: {_quote(pub.module)}")
+            if pub.entrypoints:
+                lines.append(f"      entrypoints: {_flow(pub.entrypoints)}")
+            lines.append(f"      auto_from_manifest: {'true' if pub.auto_from_manifest else 'false'}")
+            lines.append(f"      allow_internal_within_module: {'true' if pub.allow_internal_within_module else 'false'}")
+    if arch.required:
+        lines.append("  required:")
+        for req in arch.required:
+            lines.append(f"    - id: {_quote(req.id)}")
+            lines.append(f"      from: {_quote(req.from_pattern)}")
+            lines.append(f"      must_import: {_quote(req.must_import)}")
+            if req.reason:
+                lines.append(f"      reason: {_quote(req.reason)}")
+    lines.append("  ratchet:")
+    lines.append(f"    baseline_file: {_quote(arch.ratchet.baseline_file)}")
+    lines.append(f"    mode: {_quote(arch.ratchet.mode)}")
+    lines.append(f"    fail_on_expired: {'true' if arch.ratchet.fail_on_expired else 'false'}")
+    lines.append(f"    auto_prune_on_update: {'true' if arch.ratchet.auto_prune_on_update else 'false'}")
+    lines.append(f"    require_reason_on_add: {'true' if arch.ratchet.require_reason_on_add else 'false'}")
+    return lines
+
+
 def render_config(
     plan: RepositoryPlan, library: Library, generated: str, paths: tuple[str, ...] = (),
-    with_target: bool = False, chosen: str = "",
+    with_target: bool = False, chosen: str = "", arch: Optional[ArchConfig] = None,
 ) -> str:
     """YAML text of .wingbox/config.yaml for a plan; comments say what each value means."""
     judged = [part for part in plan.parts if part.state != "not-judged"]
     # An empty mapping, not `parts:` alone (that is null): a small repository has no part to declare.
-    lines = [*config_header(library, generated), "parts:" if judged else "parts: {}"]
+    lines = [*config_header(library, generated)]
+    if arch is not None:
+        lines.append("version: 2")
+    lines.append("parts:" if judged else "parts: {}")
     for part in plan.parts:
         if part.state == "not-judged":
             continue
@@ -432,6 +979,9 @@ def render_config(
     small = [part.path for part in plan.parts if part.state == "not-judged"]
     if small:
         lines.append(f"# not judged (fewer than {library.index.min_source_files} source files): {', '.join(small)}")
+    if arch is not None:
+        lines.append("")
+        lines.extend(render_arch_config(arch))
     return "\n".join(lines) + "\n"
 
 

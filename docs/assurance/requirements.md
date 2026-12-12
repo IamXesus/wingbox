@@ -6,7 +6,24 @@ Every test states the requirement it verifies in its docstring, `/* REQ-<AREA>-<
 
 876 tests carry a requirement id; 863 ids in 45 areas.
 
-Every test carries a requirement id.
+16 tests carry no requirement id:
+
+- `tests/test_arch_cli.py::ArchConfigSchemaTest::test_parse_and_roundtrip_formal_arch_schema`
+- `tests/test_arch_cli.py::ArchConfigSchemaTest::test_pin_requires_non_empty_reason`
+- `tests/test_arch_cli.py::ArchEnginePureRulesTest::test_evaluates_forbid_layer_cycle_deep_import_and_required`
+- `tests/test_arch_cli.py::ArchCliEndToEndTest::test_arch_init_ratchet_and_check_files_json`
+- `tests/test_arch_cli.py::CodexApplyPatchHookTest::test_apply_patch_dict_payload_marks_multiple_files_dirty`
+- `tests/test_arch_cli.py::CodexApplyPatchHookTest::test_apply_patch_freeform_string_payload_marks_file_dirty`
+- `tests/test_arch_cli.py::CodexApplyPatchHookTest::test_apply_patch_files_list_payload_marks_files_dirty`
+- `tests/test_arch_cli.py::CodexApplyPatchHookTest::test_failed_apply_patch_without_disk_change_does_not_mark_dirty`
+- `tests/test_arch_core_gaps.py::LazyGrammarLoadingTest::test_importing_parsers_does_not_eagerly_load_tree_sitter`
+- `tests/test_arch_core_gaps.py::LazyGrammarLoadingTest::test_parsing_typescript_loads_only_typescript_grammar`
+- `tests/test_arch_core_gaps.py::ExportPersistenceSchemaTest::test_schema_v2_persists_and_loads_export_and_abstract_metadata`
+- `tests/test_arch_core_gaps.py::ExportPersistenceSchemaTest::test_reader_remains_backward_compatible_with_schema_v1`
+- `tests/test_arch_core_gaps.py::BoundaryLinesPreservationTest::test_boundary_break_preserves_lines_and_cmd_boundaries_flag`
+- `tests/test_arch_core_gaps.py::FormalArchEvaluatorsTest::test_cross_part_forbid_and_closed_allow_rules`
+- `tests/test_arch_core_gaps.py::FormalArchEvaluatorsTest::test_public_exports_deep_import_with_remediation_hint`
+- `tests/test_arch_core_gaps.py::FormalArchEvaluatorsTest::test_acyclic_scc_enforcement_and_cycle_ratchet`
 
 | Area | Requirements | Tests | Test files |
 |---|---:|---:|---|

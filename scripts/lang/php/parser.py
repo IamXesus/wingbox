@@ -9,10 +9,12 @@ file system except ``file_hash``.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import tree_sitter_php as _tsphp
-from tree_sitter import Language as _TreeSitterLanguage
-from tree_sitter import Node, Parser
+if TYPE_CHECKING:
+    from tree_sitter import Language as _TreeSitterLanguage
+    from tree_sitter import Node
 
 from ..interface import Entity, FileResult, ImportedName, SourceRelationPayload
 from ..purpose import infer_purpose
@@ -21,7 +23,12 @@ from ..treesitter import node_text, unique_strings, walk_named
 from .validation import validation_evidence
 
 
-_PHP_LANGUAGE = _TreeSitterLanguage(_tsphp.language_php())
+@lru_cache(maxsize=1)
+def _php_language() -> _TreeSitterLanguage:
+    import tree_sitter_php as _tsphp
+    from tree_sitter import Language as _TreeSitterLanguage
+
+    return _TreeSitterLanguage(_tsphp.language_php())
 
 _DECLARATION_KINDS: dict[str, str] = {
     "class_declaration": "class",
@@ -99,7 +106,9 @@ class _DeclarationInfo:
 
 
 def _parse_root(content: str) -> Node:
-    return Parser(_PHP_LANGUAGE).parse(
+    from tree_sitter import Parser
+
+    return Parser(_php_language()).parse(
         content.encode("utf-8", errors="replace")
     ).root_node
 

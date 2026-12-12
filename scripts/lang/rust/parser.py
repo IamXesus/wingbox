@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import tree_sitter_rust as _tsr
-from tree_sitter import Language as _RustTreeSitterLanguage
-from tree_sitter import Node, Parser as _RustParser
+if TYPE_CHECKING:
+    from tree_sitter import Language as _RustTreeSitterLanguage
+    from tree_sitter import Node
 
 from ..interface import Entity, FileResult, ImportedName, TypeMembersPayload, UsePayload
 from ..purpose import infer_purpose
@@ -13,7 +15,12 @@ from ..source import add_import_line, detect_naming, file_hash
 from .symbols import use_bindings_and_sites
 
 
-_RUST_LANGUAGE = _RustTreeSitterLanguage(_tsr.language())
+@lru_cache(maxsize=1)
+def _rust_language() -> _RustTreeSitterLanguage:
+    import tree_sitter_rust as _tsr
+    from tree_sitter import Language as _RustTreeSitterLanguage
+
+    return _RustTreeSitterLanguage(_tsr.language())
 
 
 @dataclass(frozen=True)
@@ -396,7 +403,9 @@ def rust_use_positions(path: str, content: str) -> list[UsePayload]:
     A build keeps only the uses that can name another file; this is the full list, computed
     when a query first needs positions.
     """
-    root = _RustParser(_RUST_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser as _RustParser
+
+    root = _RustParser(_rust_language()).parse(content.encode("utf-8")).root_node
     return use_bindings_and_sites(root, _path_seen_from_file, full=True)[1]
 
 
@@ -407,7 +416,9 @@ def parse_rust_treesitter(
     mtime: float,
 ) -> FileResult:
     """Parse Rust source into the shared language-neutral graph contract."""
-    tree = _RustParser(_RUST_LANGUAGE).parse(content.encode("utf-8"))
+    from tree_sitter import Parser as _RustParser
+
+    tree = _RustParser(_rust_language()).parse(content.encode("utf-8"))
     root = tree.root_node
     rust_uses = _collect_uses(root)
     imports = [rust_use.path for rust_use in rust_uses]

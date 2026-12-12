@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import tree_sitter_cpp as _tscpp
-from tree_sitter import Language as _TreeSitterLanguage
-from tree_sitter import Node, Parser, Query, QueryCursor
+if TYPE_CHECKING:
+    from tree_sitter import Language as _TreeSitterLanguage
+    from tree_sitter import Node, Query
 
 from ..interface import Entity, FileResult, UsePayload
 from ..purpose import infer_purpose
@@ -19,16 +21,34 @@ from ..source import add_import_line, detect_naming, file_hash
 from ..treesitter import node_text, unique_strings
 from .symbols import brace_pairs, enclosing_brace, glob_bindings, text_classes, use_sites
 
-_CPP_LANGUAGE = _TreeSitterLanguage(_tscpp.language())
-# Every include of the file, wherever it stands: at the top, in a conditional block, inside a
-# namespace, or in the middle of a table that another file fills in.
-_INCLUDES = Query(_CPP_LANGUAGE, "(preproc_include path: (_) @path)")
-_LOCAL_RECORDS = Query(_CPP_LANGUAGE, """
+_LOCAL_RECORDS_QUERY = """
 (compound_statement (class_specifier body: (_)) @record)
 (compound_statement (struct_specifier body: (_)) @record)
 (compound_statement (declaration type: (class_specifier body: (_)) @record))
 (compound_statement (declaration type: (struct_specifier body: (_)) @record))
-""")
+"""
+
+
+@lru_cache(maxsize=1)
+def _cpp_language() -> _TreeSitterLanguage:
+    import tree_sitter_cpp as _tscpp
+    from tree_sitter import Language as _TreeSitterLanguage
+
+    return _TreeSitterLanguage(_tscpp.language())
+
+
+@lru_cache(maxsize=1)
+def _includes_query() -> Query:
+    from tree_sitter import Query
+
+    return Query(_cpp_language(), "(preproc_include path: (_) @path)")
+
+
+@lru_cache(maxsize=1)
+def _local_records_query() -> Query:
+    from tree_sitter import Query
+
+    return Query(_cpp_language(), _LOCAL_RECORDS_QUERY)
 
 # Nodes that hold declarations of the scope around them.
 # ERROR: where the grammar gives up on a stretch of the file (a macro it cannot place), it wraps what
@@ -65,7 +85,9 @@ def _includes(root: Node) -> list[tuple[str, int]]:
     """(name as written, 1-based line) of every include, in the order of the file. A quoted name is
     given plain, an angle name in its brackets; an include whose name is a macro is left out."""
     found: list[tuple[int, str, int]] = []
-    for node in QueryCursor(_INCLUDES).captures(root).get("path", []):
+    from tree_sitter import QueryCursor
+
+    for node in QueryCursor(_includes_query()).captures(root).get("path", []):
         text = node_text(node).strip()
         if node.type == "string_literal":
             name = text.strip('"').strip()
@@ -430,7 +452,9 @@ class _Collector:
 
     def nested_records(self, root: Node) -> None:
         """Classes defined inside a function body (a comparator local to a test): read like any class."""
-        for node in QueryCursor(_LOCAL_RECORDS).captures(root).get("record", ()):
+        from tree_sitter import QueryCursor
+
+        for node in QueryCursor(_local_records_query()).captures(root).get("record", ()):
             if node.id not in self.seen_records:
                 self.record(node)
 
@@ -542,7 +566,9 @@ def parse_cpp(
     mtime: float,
     result_language: str = "cpp",
 ) -> FileResult:
-    root = Parser(_CPP_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_cpp_language()).parse(content.encode("utf-8")).root_node
     includes = _includes(root)
     import_lines: dict[str, list[int]] = {}
     for name, line in includes:
@@ -588,4 +614,6 @@ def parse_cpp(
 def cpp_use_positions(path: str, content: str) -> list[UsePayload]:
     """Every use site of a C or C++ file, for the positions `usages` and `entity --positions` list."""
     del path
-    return use_sites(Parser(_CPP_LANGUAGE).parse(content.encode("utf-8")).root_node)
+    from tree_sitter import Parser
+
+    return use_sites(Parser(_cpp_language()).parse(content.encode("utf-8")).root_node)

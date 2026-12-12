@@ -17,15 +17,16 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import tree_sitter_cpp as _tscpp
-from tree_sitter import Language as _TreeSitterLanguage
-from tree_sitter import Node, Query, QueryCursor
+if TYPE_CHECKING:
+    from tree_sitter import Language as _TreeSitterLanguage
+    from tree_sitter import Node, Query
 
 from ..interface import BindingPayload, UsePayload
 
-_CPP_LANGUAGE = _TreeSitterLanguage(_tscpp.language())
-_NAMES = Query(_CPP_LANGUAGE, """
+_NAMES_QUERY = """
 (identifier) @name
 (type_identifier) @type
 (qualified_identifier) @scoped
@@ -80,7 +81,22 @@ _NAMES = Query(_CPP_LANGUAGE, """
 (base_class_clause (type_identifier) @base)
 (base_class_clause (qualified_identifier) @base)
 (base_class_clause (template_type name: (type_identifier) @base))
-""")
+"""
+
+
+@lru_cache(maxsize=1)
+def _cpp_language() -> _TreeSitterLanguage:
+    import tree_sitter_cpp as _tscpp
+    from tree_sitter import Language as _TreeSitterLanguage
+
+    return _TreeSitterLanguage(_tscpp.language())
+
+
+@lru_cache(maxsize=1)
+def _names_query() -> Query:
+    from tree_sitter import Query
+
+    return Query(_cpp_language(), _NAMES_QUERY)
 _SEGMENT_NAMES = frozenset({"identifier", "type_identifier", "namespace_identifier", "field_identifier"})
 _TEMPLATES = frozenset({"template_type", "template_function", "template_method"})
 
@@ -225,7 +241,9 @@ def _macro_class(node: Node) -> str:
 
 def use_sites(root: Node) -> list[UsePayload]:
     """Every use site of the file, in the order of the file."""
-    captures = QueryCursor(_NAMES).captures(root)
+    from tree_sitter import QueryCursor
+
+    captures = QueryCursor(_names_query()).captures(root)
     source = root.text or b""
 
     def ids(name: str) -> set[int]:

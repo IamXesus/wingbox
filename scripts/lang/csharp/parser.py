@@ -3,10 +3,12 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import tree_sitter_c_sharp as _tsc
-from tree_sitter import Language as _TreeSitterLanguage
-from tree_sitter import Node, Parser
+if TYPE_CHECKING:
+    from tree_sitter import Language as _TreeSitterLanguage
+    from tree_sitter import Node
 
 from ..interface import Entity, FileResult, ImportedName
 from ..purpose import infer_purpose
@@ -15,7 +17,12 @@ from ..treesitter import node_text, unique_strings, walk_named
 from .validation import validation_evidence
 
 
-_CSHARP_LANGUAGE = _TreeSitterLanguage(_tsc.language())
+@lru_cache(maxsize=1)
+def _csharp_language() -> _TreeSitterLanguage:
+    import tree_sitter_c_sharp as _tsc
+    from tree_sitter import Language as _TreeSitterLanguage
+
+    return _TreeSitterLanguage(_tsc.language())
 _TYPE_NODES = frozenset({
     "class_declaration",
     "interface_declaration",
@@ -87,7 +94,9 @@ def _declarations(
 
 
 def declared_csharp_types(content: str) -> tuple[str, ...]:
-    root = Parser(_CSHARP_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_csharp_language()).parse(content.encode("utf-8")).root_node
     return tuple(
         f"{namespace}.{name}" if namespace else name
         for namespace, node in _declarations(root)
@@ -192,7 +201,9 @@ def parse_csharp_treesitter(
     repo: str,
     mtime: float,
 ) -> FileResult:
-    root = Parser(_CSHARP_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_csharp_language()).parse(content.encode("utf-8")).root_node
     declarations = list(_declarations(root))
     entity_nodes = [
         (entity, node)

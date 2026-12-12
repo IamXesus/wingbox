@@ -1,9 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.20.0 - 2026-12-12
 
 ### Changes
 
+- **Formal `wingbox-arch` rule engine and `.wingbox/config.yaml` Schema v2.** Added backward-compatible
+  `arch:` configuration supporting `modules`, ordered `layers` with single-file `pins` (requiring a
+  non-empty `reason`), closed/open `allow` matrices, `forbid` rules, `acyclic` SCC rules across
+  modules/layers/files, `public_exports` facade encapsulation, `required` edges, and `ratchet`
+  baseline configuration.
+- **Zero-config ratchet initialization and delta verification CLI.** Added `wingbox arch init --ratchet`
+  (auto-infers modules, public entrypoints, intra-part layers, cross-module allow matrix, and
+  grandfathers existing debt into `.wingbox/baseline.sexp`), `wingbox arch check` (supports `--files`,
+  `--diff [REF]`, `--strict`, and `--format json|sexp|human` emitting structured `ARCH001`..`ARCH007`
+  diagnostics with file, line number, and concrete remediation hints), and `wingbox arch ratchet --shrink`.
+- **Schema v2 export persistence in `.wingbox/index.sexp`.** Persists `(export <sid> (<names...>)
+  [:abstract (<ports...>)])` metadata while remaining backward-compatible with `:schema 1` graphs and
+  preserving byte-identical legacy `search` output.
+- **Cross-part monorepo evaluation and line-accurate boundary reporting.** Added `cross_part_violations`,
+  `public_export_violations`, and `acyclic_violations` evaluators in `scripts/code_graph_search.py`,
+  preserved `edge.lines` on `BoundaryBreak`, and added `boundaries --lines`.
+- **Lazy tree-sitter grammar loading.** Deferred all language grammar imports behind `@lru_cache(maxsize=1)`
+  so CLI and parser imports load zero grammars eagerly and only load the grammar(s) required by target files.
+- **Codex `apply_patch` dirty-hook support.** Extended `wingbox hook dirty` to extract edited file paths
+  from Codex `apply_patch` / `ApplyPatch` payloads (dict `input`/`patch`/`files` and freeform string forms).
 - The interactive installer shows a Global Git ignore checkbox. Use
   `--global-gitignore` to preselect it.
 

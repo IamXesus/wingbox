@@ -36,7 +36,7 @@ jobs:
       ISSUE: ${{ github.event.issue.number }}
       REQUEST: ${{ github.event.issue.body || inputs.repository }}
       MAX_KB: "400000"
-      WINGBOX_VERSION: "0.19.1"   # the released version the maps are built with; bump on release
+      WINGBOX_VERSION: "0.20.0"   # the released version the maps are built with; bump on release
     steps:
       - name: Read and check the requested repository
         id: req

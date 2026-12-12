@@ -18,8 +18,8 @@ Before it reads the graph, the hook brings it up to date
 (freshness.ensure_graph_fresh): it may start a refresh of the graph in a
 detached process and wait for it up to WINGBOX_HOOK_WAIT seconds. When the
 graph still misses known changes it says so, `(wingbox-graph-stale ...)`, and
-gives no context from it. `wingbox hook dirty` (PostToolUse on Edit and Write)
-marks the edited file.
+gives no context from it. `wingbox hook dirty` (PostToolUse on Edit, Write, MultiEdit,
+and Codex apply_patch) marks the edited file(s).
 
 The graph is read as text with regular expressions, not with the query
 engine, so that a graph of 8,000 files is answered in a fraction of a second.

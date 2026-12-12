@@ -8,9 +8,10 @@ of the same spelling and are not use sites.
 """
 from __future__ import annotations
 
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
 
-from tree_sitter import Language, Node, Query, QueryCursor
+if TYPE_CHECKING:
+    from tree_sitter import Language, Node, Query
 
 from ..interface import BindingPayload, UsePayload
 
@@ -332,6 +333,8 @@ _QUERIES: dict[int, tuple[Query, Query]] = {}
 def _queries(language: Language) -> tuple[Query, Query]:
     key = id(language)
     if key not in _QUERIES:
+        from tree_sitter import Query
+
         _QUERIES[key] = (Query(language, _NAME_QUERY), Query(language, _CALL_QUERY))
     return _QUERIES[key]
 
@@ -508,6 +511,8 @@ def use_sites(
     if language is None or not wanted_bytes:
         return uses
     name_query, call_query = _queries(language)
+    from tree_sitter import QueryCursor
+
     for node in QueryCursor(name_query).captures(root).get("name", []):
         if node.text not in wanted_bytes:
             continue

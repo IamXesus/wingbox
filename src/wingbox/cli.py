@@ -40,6 +40,13 @@
                                             Upgrade with the installer that installed Wingbox (pipx, uv
                                             or pip), then refresh what install put in place
     wingbox add [LANGUAGE ...] [--list]     Kept for compatibility with 0.12: every parser is in the package
+    wingbox arch init [--root DIR] [--ratchet] [--policy closed|open] [--force] [--dry-run] [--format human|sexp|json]
+                                            Infer formal `arch:` rules from the graph and grandfather legacy debt into
+                                            .wingbox/baseline.sexp (ratchet mode)
+    wingbox arch check [--root DIR] [--files PATH ...] [--diff [REF]] [--strict] [--format sexp|json|human]
+                                            Evaluate formal architecture rules (allow/forbid/layers/public_exports/acyclic/required)
+    wingbox arch ratchet [--root DIR] [--shrink]
+                                            Remove resolved stale entries from .wingbox/baseline.sexp
     wingbox hook pre-search                 The Claude Code PreToolUse hook (reads the hook input on stdin)
     wingbox hook dirty                      The Claude Code PostToolUse hook on Edit and Write: marks the
                                             changed file so the graph is refreshed before its next use
@@ -1874,6 +1881,139 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
 
+ARCH_USAGE = """usage: wingbox arch <subcommand> [options]
+
+Subcommands:
+  init [--root DIR] [--ratchet] [--policy closed|open] [--force] [--dry-run] [--format human|sexp|json]
+       Infer formal `arch:` config from the graph and grandfather legacy violations into .wingbox/baseline.sexp.
+  check [--root DIR] [--files PATH ...] [--diff [REF]] [--strict] [--format sexp|json|human] [--no-refresh]
+       Check architecture rules against the graph (or fast in-memory overlay for --files / --diff).
+  ratchet [--root DIR] [--shrink]
+       Shrink .wingbox/baseline.sexp by removing resolved stale entries."""
+
+
+def _arch_command(args: list[str], cwd: str) -> int:
+    """Dispatch `wingbox arch init|check|ratchet`."""
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(ARCH_USAGE)
+        return 0
+
+    sub, rest = args[0], args[1:]
+    if any(a in ("-h", "--help") for a in rest):
+        print(ARCH_USAGE)
+        return 0
+
+    load_script("architecture")
+    from architecture import arch_engine
+
+    # Resolve --root if given
+    root_arg: Optional[str] = None
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--root" and i + 1 < len(rest):
+            root_arg = os.path.normpath(os.path.join(cwd, rest[i + 1]))
+            i += 2
+            continue
+        i += 1
+    root = root_arg or _find_root(cwd) or cwd
+
+    # Resolve output format
+    fmt: Optional[str] = None
+    for idx, tok in enumerate(rest):
+        if tok == "--format" and idx + 1 < len(rest):
+            fmt = rest[idx + 1]
+        elif tok == "--json":
+            fmt = "json"
+        elif tok == "--sexp":
+            fmt = "sexp"
+        elif tok == "--human":
+            fmt = "human"
+    if fmt is not None and fmt not in ("json", "sexp", "human"):
+        print(f"[wingbox arch] ERROR: unknown --format {fmt!r} (expected json, sexp, or human)", file=sys.stderr)
+        return 3
+
+    if sub == "init":
+        ratchet = "--no-ratchet" not in rest
+        force = "--force" in rest
+        dry_run = "--dry-run" in rest
+        policy = "auto"
+        for idx, tok in enumerate(rest):
+            if tok == "--policy" and idx + 1 < len(rest):
+                policy = rest[idx + 1]
+        if policy not in ("auto", "closed", "open"):
+            print(f"[wingbox arch init] ERROR: unknown --policy {policy!r} (expected closed or open)", file=sys.stderr)
+            return 3
+        if "--no-refresh" not in rest:
+            _refresh_before_query(["arch", "--root", root], cwd)
+        result = arch_engine.init_arch_ratchet(
+            root, ratchet=ratchet, policy=policy, force=force, dry_run=dry_run,
+        )
+        out_fmt = fmt or "human"
+        if out_fmt == "json":
+            print(arch_engine.format_arch_init_json(result))
+        elif out_fmt == "sexp":
+            print(arch_engine.format_arch_init_sexp(result))
+        else:
+            print(arch_engine.format_arch_init_human(result))
+        return 0 if result.status == "ok" else 1
+
+    if sub == "check":
+        strict = "--strict" in rest
+        no_refresh = "--no-refresh" in rest
+        files: Optional[list[str]] = None
+        diff_ref: Optional[str] = None
+        idx = 0
+        while idx < len(rest):
+            tok = rest[idx]
+            if tok == "--files":
+                if files is None:
+                    files = []
+                idx += 1
+                while idx < len(rest) and not rest[idx].startswith("-"):
+                    files.append(rest[idx])
+                    idx += 1
+                continue
+            if tok == "--diff":
+                if idx + 1 < len(rest) and not rest[idx + 1].startswith("-"):
+                    diff_ref = rest[idx + 1]
+                    idx += 2
+                else:
+                    diff_ref = "HEAD"
+                    idx += 1
+                continue
+            if tok in ("--root", "--format"):
+                idx += 2
+                continue
+            idx += 1
+
+        if files is None and diff_ref is None and not no_refresh:
+            _refresh_before_query(["arch", *rest], cwd)
+
+        result = arch_engine.check_arch(
+            root, files=files, diff_ref=diff_ref, strict=strict,
+        )
+        out_fmt = fmt or "sexp"
+        if out_fmt == "json":
+            print(arch_engine.format_arch_check_json(result))
+        elif out_fmt == "human":
+            print(arch_engine.format_arch_check_human(result))
+        else:
+            print(arch_engine.format_arch_check_sexp(result))
+        return result.exit_code
+
+    if sub == "ratchet":
+        if "--shrink" not in rest:
+            print("[wingbox arch ratchet] ERROR: pass --shrink to prune resolved baseline entries", file=sys.stderr)
+            return 2
+        code, message = arch_engine.shrink_baseline(root)
+        stream = sys.stdout if code == 0 else sys.stderr
+        print(f"[wingbox arch ratchet] {message}", file=stream)
+        return code
+
+    print(f"[wingbox arch] ERROR: unknown subcommand {sub!r}\n{ARCH_USAGE}", file=sys.stderr)
+    return 2
+
+
 def _run(argv: Optional[list[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help", "help"):
@@ -1908,6 +2048,8 @@ def _run(argv: Optional[list[str]] = None) -> int:
         return mcp_server.main(rest, cwd)
     if command == "init":
         return _init(rest, cwd)
+    if command == "arch":
+        return _arch_command(rest, cwd)
     if command in _ARCHITECTURE_COMMANDS:
         # They read the graph like the query commands: bring it up to date first, or say it is stale.
         _refresh_before_query([command, *rest], cwd)

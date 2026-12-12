@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-import tree_sitter_go as _tsg
-from tree_sitter import Language as _TreeSitterLanguage
-from tree_sitter import Node, Parser
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tree_sitter import Language as _TreeSitterLanguage
+    from tree_sitter import Node
 
 from ..interface import Entity, FileResult, ImportedName
 from ..purpose import infer_purpose
@@ -11,7 +14,12 @@ from ..treesitter import node_text, unique_strings, walk_named
 from .validation import validation_evidence
 
 
-_GO_LANGUAGE = _TreeSitterLanguage(_tsg.language())
+@lru_cache(maxsize=1)
+def _go_language() -> _TreeSitterLanguage:
+    import tree_sitter_go as _tsg
+    from tree_sitter import Language as _TreeSitterLanguage
+
+    return _TreeSitterLanguage(_tsg.language())
 
 
 def _field_children(node: Node, field_name: str) -> list[Node]:
@@ -143,7 +151,9 @@ def parse_go_treesitter(
     repo: str,
     mtime: float,
 ) -> FileResult:
-    root = Parser(_GO_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_go_language()).parse(content.encode("utf-8")).root_node
     located_specs = _import_specs(root)
     import_specs = [(import_path, alias) for import_path, alias, _line in located_specs]
     import_lines: dict[str, list[int]] = {}

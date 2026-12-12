@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from functools import lru_cache
+from typing import TYPE_CHECKING
 
-import tree_sitter_java as _tsj
-from tree_sitter import Language as _TreeSitterLanguage
-from tree_sitter import Node, Parser
+if TYPE_CHECKING:
+    from tree_sitter import Language as _TreeSitterLanguage
+    from tree_sitter import Node
 
 from ..interface import Entity, FileResult, ImportedName
 from ..purpose import infer_purpose
@@ -14,7 +16,12 @@ from ..treesitter import node_text, unique_strings, walk_named
 from .validation import validation_evidence
 
 
-_JAVA_LANGUAGE = _TreeSitterLanguage(_tsj.language())
+@lru_cache(maxsize=1)
+def _java_language() -> _TreeSitterLanguage:
+    import tree_sitter_java as _tsj
+    from tree_sitter import Language as _TreeSitterLanguage
+
+    return _TreeSitterLanguage(_tsj.language())
 _TYPE_NODES = frozenset({
     "class_declaration",
     "interface_declaration",
@@ -50,7 +57,9 @@ def _package_name(root: Node) -> str:
 
 
 def declared_java_types(content: str) -> tuple[str, ...]:
-    root = Parser(_JAVA_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_java_language()).parse(content.encode("utf-8")).root_node
     package = _package_name(root)
     return tuple(
         f"{package}.{name}" if package else name
@@ -159,7 +168,9 @@ def parse_java_treesitter(
     repo: str,
     mtime: float,
 ) -> FileResult:
-    root = Parser(_JAVA_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_java_language()).parse(content.encode("utf-8")).root_node
     package = _package_name(root)
     declaration_nodes = [
         node for node in root.named_children if node.type in _TYPE_NODES

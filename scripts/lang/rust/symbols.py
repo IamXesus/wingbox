@@ -8,9 +8,10 @@ shadow a module-level name of the same spelling: they are not use sites.
 """
 from __future__ import annotations
 
-from typing import Callable, Iterator
+from typing import TYPE_CHECKING, Callable, Iterator
 
-from tree_sitter import Node
+if TYPE_CHECKING:
+    from tree_sitter import Node
 
 from ..interface import BindingPayload, UsePayload
 

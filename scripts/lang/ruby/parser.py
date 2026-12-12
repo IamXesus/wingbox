@@ -1,8 +1,11 @@
 from __future__ import annotations
 
-import tree_sitter_ruby as _tsruby
-from tree_sitter import Language as _TreeSitterLanguage
-from tree_sitter import Node, Parser
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from tree_sitter import Language as _TreeSitterLanguage
+    from tree_sitter import Node
 
 from ..interface import Entity, FileResult, ImportedName, SourceRelationPayload
 from ..purpose import infer_purpose
@@ -11,7 +14,12 @@ from ..treesitter import node_text, unique_strings
 from .validation import validation_evidence
 
 
-_RUBY_LANGUAGE = _TreeSitterLanguage(_tsruby.language())
+@lru_cache(maxsize=1)
+def _ruby_language() -> _TreeSitterLanguage:
+    import tree_sitter_ruby as _tsruby
+    from tree_sitter import Language as _TreeSitterLanguage
+
+    return _TreeSitterLanguage(_tsruby.language())
 _DECLARATION_NODES = frozenset({"class", "module"})
 _ASSOCIATIONS = frozenset({
     "belongs_to",
@@ -167,7 +175,9 @@ def _extract_entities(root: Node) -> tuple[list[Entity], list[str]]:
 def ruby_declarations(
     content: str,
 ) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]]]:
-    root = Parser(_RUBY_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_ruby_language()).parse(content.encode("utf-8")).root_node
     entities, exported_names = _extract_entities(root)
     bases = {
         entity.name: tuple(entity.bases)
@@ -422,7 +432,9 @@ def parse_ruby_treesitter(
     repo: str,
     mtime: float,
 ) -> FileResult:
-    root = Parser(_RUBY_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_ruby_language()).parse(content.encode("utf-8")).root_node
     entities, exported_names = _extract_entities(root)
     imports, imported_names, relations, import_lines = _walk_dependencies(
         root,

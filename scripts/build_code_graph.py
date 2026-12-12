@@ -304,7 +304,7 @@ def prepare_wingbox_directory(root: str) -> None:
 # 6: validation is read from the syntax tree and stored with its evidence.
 # 7: results carry the lines of their import statements (import_lines, line of a name) and text_hash.
 CACHE_SCHEMA_VERSION = 8
-MAP_SCHEMA_VERSION = 1
+MAP_SCHEMA_VERSION = 2
 BUILDER_CONFIG_VERSION = "2026-11-16-php"
 
 # Default timeout for LSP requests (seconds)
@@ -1452,6 +1452,10 @@ def module_node(node_id: str, r: FileResult, root: str, purpose: str) -> dict:
     }
     if r.entities:
         node["entities"] = r.entities
+    if r.exported_names:
+        node["exported_names"] = list(r.exported_names)
+    if r.exports_abstract:
+        node["exports_abstract"] = list(r.exports_abstract)
     return node
 
 
@@ -3784,6 +3788,21 @@ def render_sexp(
                 if methods:
                     parts.append(f"(:methods {' '.join(methods)})")
                 lines.append(" ".join(parts) + ")")
+        exported = [name for name in node.get("exported_names", []) if name]
+        abstract_exports = [name for name in node.get("exports_abstract", []) if name]
+        if exported or abstract_exports:
+            exp_list = " ".join(
+                name if _is_safe_path_atom(name) else f'"{_sexp_escape(name)}"'
+                for name in exported
+            )
+            if abstract_exports:
+                abs_list = " ".join(
+                    name if _is_safe_path_atom(name) else f'"{_sexp_escape(name)}"'
+                    for name in abstract_exports
+                )
+                lines.append(f"(export {sid} ({exp_list}) :abstract ({abs_list}))")
+            else:
+                lines.append(f"(export {sid} ({exp_list}))")
     lines.append("")
 
     # -- Edges --

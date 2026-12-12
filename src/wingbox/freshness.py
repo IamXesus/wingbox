@@ -55,7 +55,8 @@ REFRESH_LOCK_NAME = "refresh.lock"
 REFRESH_LOG_NAME = "refresh.log"
 CHECKED_NAME = "graph-checked"
 SKIPPED_NAME = "graph-skipped.sexp"   # written by the builder: the languages its last build left out
-EDIT_TOOLS = frozenset(("Edit", "Write", "MultiEdit"))
+EDIT_TOOLS = frozenset(("Edit", "Write", "MultiEdit", "apply_patch", "ApplyPatch"))
+_APPLY_PATCH_TOOLS = frozenset(("apply_patch", "ApplyPatch"))
 DEFAULT_HOOK_WAIT = 3.0
 DEFAULT_REFRESH_WAIT = 600.0
 DEFAULT_CHECK_INTERVAL = 0.0
@@ -558,18 +559,84 @@ def relative_path(root: str, path: str) -> Optional[str]:
     return relative or None
 
 
-def _edited_path(payload: object) -> Optional[str]:
-    if not isinstance(payload, dict) or payload.get("tool_name") not in EDIT_TOOLS:
-        return None
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, dict):
-        return None
-    file_path = tool_input.get("file_path")
-    if not isinstance(file_path, str) or not file_path:
-        return None
-    base = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
+def _extract_apply_patch_paths(patch_text: str) -> list[str]:
+    """Extract file paths from Codex `apply_patch` headers (or unified diff fallback)."""
+    found: list[str] = []
+    seen: set[str] = set()
+    prefixes = (
+        "*** Update File:",
+        "*** Add File:",
+        "*** Delete File:",
+        "*** Move to:",
+    )
+    for raw_line in patch_text.splitlines():
+        line = raw_line.strip()
+        for prefix in prefixes:
+            if line.startswith(prefix):
+                candidate = line[len(prefix):].strip()
+                if candidate and candidate not in seen:
+                    seen.add(candidate)
+                    found.append(candidate)
+                break
+    if not found:
+        for raw_line in patch_text.splitlines():
+            if raw_line.startswith("+++ "):
+                candidate = raw_line[4:].strip().split("\t", 1)[0]
+                if candidate.startswith("b/"):
+                    candidate = candidate[2:]
+                if candidate and candidate != "/dev/null" and candidate not in seen:
+                    seen.add(candidate)
+                    found.append(candidate)
+    return found
+
+
+def _edited_paths(payload: object) -> list[str]:
+    """All absolute file paths touched by an Edit, Write, MultiEdit, or Codex apply_patch payload."""
+    if not isinstance(payload, dict):
+        return []
+    tool_name = payload.get("tool_name")
+    if tool_name not in EDIT_TOOLS:
+        return []
+    base = payload.get("cwd") if isinstance(payload.get("cwd"), str) and payload["cwd"] else os.getcwd()
     local_path = portable().local_path
-    return os.path.join(local_path(base), local_path(file_path))
+    local_base = local_path(base)
+    tool_input = payload.get("tool_input")
+
+    raw_paths: list[str] = []
+    if tool_name in _APPLY_PATCH_TOOLS:
+        if isinstance(tool_input, str):
+            raw_paths.extend(_extract_apply_patch_paths(tool_input))
+        elif isinstance(tool_input, dict):
+            for key in ("input", "patch", "diff"):
+                val = tool_input.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_paths.extend(_extract_apply_patch_paths(val))
+            for key in ("files", "paths"):
+                val = tool_input.get(key)
+                if isinstance(val, list):
+                    raw_paths.extend(item for item in val if isinstance(item, str) and item.strip())
+            for key in ("file_path", "path"):
+                val = tool_input.get(key)
+                if isinstance(val, str) and val.strip():
+                    raw_paths.append(val.strip())
+    elif isinstance(tool_input, dict):
+        file_path = tool_input.get("file_path")
+        if isinstance(file_path, str) and file_path:
+            raw_paths.append(file_path)
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for p in raw_paths:
+        full = os.path.normpath(os.path.join(local_base, local_path(p)))
+        if full not in seen:
+            seen.add(full)
+            resolved.append(full)
+    return resolved
+
+
+def _edited_path(payload: object) -> Optional[str]:
+    paths = _edited_paths(payload)
+    return paths[0] if paths else None
 
 
 def _reported_failure(payload: dict) -> bool:
@@ -584,27 +651,37 @@ def _changed_on_disk(root: str, relative: str, snapshot: Optional[Snapshot]) -> 
 
 
 def run_post_edit(stdin_text: str) -> None:
-    """Mark the file of a successful Edit or Write changed, when it belongs to a project with a graph."""
+    """Mark the file(s) of a successful Edit, Write, MultiEdit, or Codex apply_patch changed."""
     try:
         payload = json.loads(stdin_text) if stdin_text.strip() else None
     except json.JSONDecodeError:
         return
-    path = _edited_path(payload)
-    if path is None:
-        return
-    root = find_project(os.path.dirname(path))
-    if root is None:
-        return
-    relative = relative_path(root, path)
-    if relative is None or relative.split("/", 1)[0] in _NOT_TRACKED:
-        return
-    snapshot = read_snapshot(root)
-    if snapshot is not None and not is_tracked_path(snapshot, relative):
+    paths = _edited_paths(payload)
+    if not paths:
         return
     assert isinstance(payload, dict)
-    if _reported_failure(payload) and not _changed_on_disk(root, relative, snapshot):
-        return
-    mark_changed(root, [relative])
+    by_root: dict[str, list[str]] = {}
+    for path in paths:
+        root = find_project(os.path.dirname(path))
+        if root is None:
+            continue
+        relative = relative_path(root, path)
+        if relative is None or relative.split("/", 1)[0] in _NOT_TRACKED:
+            continue
+        by_root.setdefault(root, []).append(relative)
+
+    failed = _reported_failure(payload)
+    for root, relatives in by_root.items():
+        snapshot = read_snapshot(root)
+        tracked: list[str] = []
+        for rel in relatives:
+            if snapshot is not None and not is_tracked_path(snapshot, rel):
+                continue
+            if failed and not _changed_on_disk(root, rel, snapshot):
+                continue
+            tracked.append(rel)
+        if tracked:
+            mark_changed(root, tracked)
 
 
 # ---------------------------------------------------------------------------

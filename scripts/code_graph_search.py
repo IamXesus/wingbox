@@ -93,6 +93,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import datetime
+import fnmatch
 import functools
 import hashlib
 import io
@@ -100,7 +101,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Optional, Union
 
@@ -133,7 +134,8 @@ else:
     import source_kinds
     import usages_forms
 
-MAP_SCHEMA_VERSION = 1
+MAP_SCHEMA_VERSION = 2
+SUPPORTED_MAP_SCHEMA_VERSIONS = frozenset({"1", "2"})
 MAX_SEARCH_PATTERN_LENGTH = 256
 MAX_QUERY_DEPTH = 50
 
@@ -717,6 +719,8 @@ class CodeGraph:
         self.capabilities: dict[str, list[CapabilityFact]] = {}   # module -> what its file does
         self.capability_known: dict[tuple[str, str], str] = {}    # (module, capability) -> baseline file
         self.declared_unread: dict[str, list[str]] = {}   # part -> its rule files that were not read
+        self.exports: dict[str, tuple[str, ...]] = {}     # module -> exported symbol names
+        self.abstract_exports: dict[str, tuple[str, ...]] = {}  # module -> exported abstract/port names
         self._root: str = ""
 
     def load(self, path: str, root: Optional[str] = None, focus: Optional[str] = None) -> MapLoadResult:
@@ -772,6 +776,8 @@ class CodeGraph:
         self.capabilities = {}
         self.capability_known = {}
         self.declared_unread = {}
+        self.exports = {}
+        self.abstract_exports = {}
         self._root = os.path.abspath(root if root is not None else project_root_of(path))
         try:
             with open(path, "r", encoding="utf-8") as code_graph:
@@ -804,7 +810,7 @@ class CodeGraph:
                     return MapLoadErr("code-graph header is missing schema or node count")
                 if schema_index + 1 >= len(header_tokens):
                     return MapLoadErr("code-graph header has no schema value")
-                if header_tokens[schema_index + 1] != str(MAP_SCHEMA_VERSION):
+                if header_tokens[schema_index + 1] not in SUPPORTED_MAP_SCHEMA_VERSIONS:
                     return MapLoadErr(
                         f"unsupported code-graph schema: "
                         f"{header_tokens[schema_index + 1]}"
@@ -914,6 +920,19 @@ class CodeGraph:
                 ent = EntityFact(module, name, kind, line_num, bases, deco, methods)
                 self.entities.setdefault(module, []).append(ent)
                 self.entity_by_name.setdefault(name, []).append(ent)
+
+            elif kind == "export" and len(tokens) >= 3:
+                module = _resolve(tokens[1])
+                exported_names = tuple(parse_sub_list(tokens[2]))
+                if exported_names:
+                    self.exports[module] = exported_names
+                rest = tokens[3:]
+                for idx, tok in enumerate(rest):
+                    if tok == ":abstract" and idx + 1 < len(rest):
+                        abstract_names = tuple(parse_sub_list(rest[idx + 1]))
+                        if abstract_names:
+                            self.abstract_exports[module] = abstract_names
+                        break
 
             elif kind in _EDGE_KINDS and len(tokens) >= 3:
                 source = _resolve(tokens[1])
@@ -1479,14 +1498,17 @@ def _edge_lines(e: Edge) -> str:
 _LINE_MARK = re.compile(r" :lines?(?: \d+)+")
 _LINED_FACTS = ("(imports ", "(refs ")
 _SNAPSHOT_FACT = "(built-from "
+_SCHEMA_V2_META_FACTS = ("(export ",)
 
 
 def _fact_without_lines(line: str) -> Optional[str]:
     """A line of the graph file as it read before edges carried lines and the header named the snapshot:
-    imports and refs without their line mark; None for the built-from fact."""
+    imports and refs without their line mark; None for the built-from and schema-v2 export metadata facts."""
     if line.startswith(_LINED_FACTS):
         return _LINE_MARK.sub("", line, count=1)
-    return None if line.startswith(_SNAPSHOT_FACT) else line
+    if line.startswith(_SNAPSHOT_FACT) or line.startswith(_SCHEMA_V2_META_FACTS):
+        return None
+    return line
 
 
 def _read_edge_lines(tokens: list[str]) -> tuple[int, ...]:
@@ -2882,6 +2904,8 @@ def cmd_search(_g: CodeGraph, pattern: str, sexp_path: str, lines: bool = False)
     try:
         with open(sexp_path, "r", encoding="utf-8") as code_graph:
             for stored in code_graph:
+                if stored.startswith(_SCHEMA_V2_META_FACTS):
+                    continue
                 line = stored if lines else _fact_without_lines(stored)
                 if line is not None and search_pattern_matches(parsed_pattern.value, line):
                     print(line.rstrip())
@@ -2907,6 +2931,7 @@ class BoundaryBreak:
     rule: str          # "<from> -> <to>": the deny rule of the style
     known: str         # baseline file of the project that already lists this pair, or ""
     severity: str = "violation"   # candidate: the rule itself gives candidates (a utility on infrastructure)
+    lines: tuple[int, ...] = ()   # 1-based line numbers of the offending import statement(s)
 
 
 def _is_entry_root(g: CodeGraph, module_id: str) -> bool:
@@ -2965,6 +2990,7 @@ def boundary_violations(g: CodeGraph, scope_mods: set[str]) -> list[BoundaryBrea
                 g.arch_parts.get(source.part, {}).get("style", "-"),
                 rule=f"{source.layer} -> {target.layer}", known=g.known.get((src_mod, tgt_mod), ""),
                 severity="candidate" if (source.part, source.layer, target.layer) in g.candidate_rules else "violation",
+                lines=edge.lines,
             ))
     return found
 
@@ -3253,7 +3279,7 @@ def _strict_result(g: CodeGraph, scope_mods: set[str], unchecked: list[NotChecke
     return STRICT_EXIT[status]
 
 
-def cmd_boundaries(g: CodeGraph, module_id: str, strict: bool = False) -> int:
+def cmd_boundaries(g: CodeGraph, module_id: str, strict: bool = False, lines: bool = False) -> int:
     """Check the boundary rules of the style of each part (or of the rules the part declares).
 
     A pair is a violation when both layers come from rules (folders, file
@@ -3307,11 +3333,18 @@ def cmd_boundaries(g: CodeGraph, module_id: str, strict: bool = False) -> int:
         known = f" :known {_q(item.known)}{_known_terms(g.known_terms, (item.source, item.target))}" if item.known else ""
         if fact == "violation":
             known = _expired_terms(g.known_expired, (item.source, item.target))
+        line_mark = ""
+        if lines and item.lines:
+            line_mark = (
+                f" :line {item.lines[0]}"
+                if len(item.lines) == 1
+                else f" :lines {' '.join(str(n) for n in item.lines)}"
+            )
         print(
             f"({fact} {item.source} {item.target} :src-layer {item.source_layer} :tgt-layer {item.target_layer} "
             f":via {item.kind} :lang {g.module_lang(item.source)} :part {_q(item.part)} :style {item.style} "
             f":rule {_q(item.rule)}{known} :src-file {_q(g.module_to_file(item.source))} "
-            f":tgt-file {_q(g.module_to_file(item.target))} {_q(item.reason)})"
+            f":tgt-file {_q(g.module_to_file(item.target))}{line_mark} {_q(item.reason)})"
         )
     print(
         f"(boundaries-summary :violations {len(pairs['violation'])} :known {len(pairs['violation-known'])} "
@@ -3380,6 +3413,444 @@ def _strong_groups(nodes: Sequence[str], edges: dict[str, set[str]]) -> list[lis
                         break
                 groups.append(sorted(group))
     return groups
+
+
+# ---------------------------------------------------------------------------
+# Formal cross-part / monorepo, public-export, and acyclicity evaluators
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CrossPartRule:
+    """Declarative cross-part / cross-module forbid or allow rule."""
+
+    rule_id: str
+    from_parts: tuple[str, ...]
+    to_parts: tuple[str, ...]
+    bidirectional: bool = False
+    include_type_only: bool = True
+    reason: str = ""
+    use_instead: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CrossPartBreak:
+    """A cross-part or cross-module import edge that violates a forbid or closed-allow rule."""
+
+    source: str
+    target: str
+    source_part: str
+    target_part: str
+    kind: str               # imports | data-flow
+    code: str               # ARCH002 (forbid) | ARCH003 (closed allow)
+    rule_id: str
+    reason: str
+    hint: str
+    lines: tuple[int, ...] = ()
+    type_only: bool = False
+
+
+@dataclass(frozen=True)
+class DeepImportBreak:
+    """An import into a module's internal file that bypasses its declared public_exports entrypoints."""
+
+    source: str
+    target: str
+    source_part: str
+    target_part: str
+    entrypoints: tuple[str, ...]
+    imported_symbols: tuple[str, ...] = ()
+    code: str = "ARCH004"
+    reason: str = ""
+    hint: str = ""
+    lines: tuple[int, ...] = ()
+    type_only: bool = False
+
+
+@dataclass(frozen=True)
+class CycleBreak:
+    """A strongly connected component (|SCC| > 1) violating an acyclic constraint."""
+
+    rule_id: str
+    scope: str              # modules | layers | files
+    members: tuple[str, ...]
+    edge_count: int
+    sample_edges: tuple[tuple[str, str, tuple[int, ...]], ...] = ()
+    code: str = "ARCH005"
+    reason: str = ""
+    hint: str = ""
+    known: bool = False
+
+
+def _selector_matches_part(selector: str, part: str, layer: str = "") -> bool:
+    """Match a selector ('*', 'pkg-a', 'pkg-*', '*#domain', 'pkg-a#infra') against (part, layer)."""
+    if selector == "*":
+        return True
+    if "#" in selector:
+        part_pat, layer_pat = selector.split("#", 1)
+        return fnmatch.fnmatch(part, part_pat) and fnmatch.fnmatch(layer, layer_pat)
+    return fnmatch.fnmatch(part, selector)
+
+
+def _edge_imported_names(edge: Edge) -> tuple[str, ...]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for route in edge.names:
+        for name in route.names:
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return tuple(names)
+
+
+def find_permitted_ports(
+    g: CodeGraph,
+    source_mod: str,
+    target_mod: str,
+    permitted_layers: Sequence[str] = (),
+) -> list[tuple[str, str]]:
+    """Find abstract interfaces/ports in permitted layers that target_mod implements or that match its layer."""
+    source_part = module_label(g, source_mod).part
+    target_bases: set[str] = set()
+    for ent in g.entities.get(target_mod, ()):
+        target_bases.update(ent.bases)
+
+    allowed_set = set(permitted_layers)
+    matched: list[tuple[str, str]] = []
+    fallback: list[tuple[str, str]] = []
+    for mod in sorted(g.nodes):
+        lbl = module_label(g, mod)
+        if lbl.part != source_part:
+            continue
+        if allowed_set and lbl.layer not in allowed_set:
+            continue
+        ports: list[str] = list(g.abstract_exports.get(mod, ()))
+        for ent in g.entities.get(mod, ()):
+            if ent.kind == "ifc" and ent.name not in ports:
+                ports.append(ent.name)
+        for port in ports:
+            if port in target_bases:
+                matched.append((mod, port))
+            else:
+                fallback.append((mod, port))
+    return matched if matched else fallback[:5]
+
+
+def cross_part_violations(
+    g: CodeGraph,
+    scope_mods: set[str],
+    *,
+    forbid_rules: Sequence[CrossPartRule] = (),
+    allow_rules: Sequence[CrossPartRule] = (),
+    default_policy: str = "open",
+    check_type_only: bool = True,
+    part_of: Optional[Callable[[str], str]] = None,
+) -> list[CrossPartBreak]:
+    """Evaluate cross-part / monorepo forbid and closed-world allow rules over import/data-flow edges.
+
+    Does not alter intra-part `boundary_violations`; intended for monorepo cross-package rules
+    and formal `arch:` policy evaluation.
+    """
+    if not g.arch_parts:
+        _default_labels(g)
+
+    def _part(mod: str) -> str:
+        return part_of(mod) if part_of is not None else module_label(g, mod).part
+
+    def _matches_rule(rule: CrossPartRule, src_part: str, src_layer: str, tgt_part: str, tgt_layer: str) -> bool:
+        forward = (
+            any(_selector_matches_part(sel, src_part, src_layer) for sel in rule.from_parts)
+            and any(_selector_matches_part(sel, tgt_part, tgt_layer) for sel in rule.to_parts)
+        )
+        if forward:
+            return True
+        if rule.bidirectional:
+            return (
+                any(_selector_matches_part(sel, tgt_part, tgt_layer) for sel in rule.from_parts)
+                and any(_selector_matches_part(sel, src_part, src_layer) for sel in rule.to_parts)
+            )
+        return False
+
+    found: list[CrossPartBreak] = []
+    for src_mod in sorted(scope_mods):
+        src_label = module_label(g, src_mod)
+        src_part = _part(src_mod)
+        for edge in g.edges_from.get(src_mod, ()):
+            if edge.etype not in ("imports", "data-flow"):
+                continue
+            if ":mock" in edge.flags:
+                continue
+            tgt_mod = edge.target.split("::")[0]
+            if tgt_mod == src_mod or tgt_mod not in g.nodes:
+                continue
+            tgt_label = module_label(g, tgt_mod)
+            tgt_part = _part(tgt_mod)
+            if src_part == tgt_part:
+                continue
+            edge_type_only = ":type-only" in edge.flags
+
+            # 1. Explicit forbid rules (always evaluated)
+            for rule in forbid_rules:
+                if edge_type_only and not (check_type_only or rule.include_type_only):
+                    continue
+                if _matches_rule(rule, src_part, src_label.layer, tgt_part, tgt_label.layer):
+                    instead = f" Use {', '.join(rule.use_instead)} instead." if rule.use_instead else ""
+                    reason = rule.reason or f"Forbidden cross-part import {src_part} -> {tgt_part}"
+                    found.append(CrossPartBreak(
+                        source=src_mod,
+                        target=tgt_mod,
+                        source_part=src_part,
+                        target_part=tgt_part,
+                        kind=edge.etype,
+                        code="ARCH002",
+                        rule_id=rule.rule_id,
+                        reason=reason,
+                        hint=f"{reason}.{instead}".replace("..", "."),
+                        lines=edge.lines,
+                        type_only=edge_type_only,
+                    ))
+
+            # 2. Closed-world allow matrix (when default_policy == "closed")
+            if default_policy == "closed":
+                if edge_type_only and not check_type_only:
+                    continue
+                permitted = any(
+                    _matches_rule(rule, src_part, src_label.layer, tgt_part, tgt_label.layer)
+                    for rule in allow_rules
+                )
+                if not permitted:
+                    found.append(CrossPartBreak(
+                        source=src_mod,
+                        target=tgt_mod,
+                        source_part=src_part,
+                        target_part=tgt_part,
+                        kind=edge.etype,
+                        code="ARCH003",
+                        rule_id="closed-allow-matrix",
+                        reason=f"Cross-part dependency {src_part} -> {tgt_part} is not listed in arch.allow",
+                        hint=f"Route through an allowed shared module or add an explicit allow rule for {src_part} -> {tgt_part}.",
+                        lines=edge.lines,
+                        type_only=edge_type_only,
+                    ))
+    return found
+
+
+def _matches_entrypoint(g: CodeGraph, mod: str, entrypoints: Sequence[str]) -> bool:
+    """Return True if module ID or its repository-relative file path matches any declared entrypoint."""
+    rel_file = _impact_file(g, mod)
+    for ep in entrypoints:
+        normalized = ep.replace("\\", "/").lstrip("./")
+        if mod == normalized or rel_file == normalized:
+            return True
+        # Also match extension-stripped module ID against entrypoint path
+        if "." in normalized and normalized.rsplit(".", 1)[0] == mod:
+            return True
+        if fnmatch.fnmatch(rel_file, normalized) or fnmatch.fnmatch(mod, normalized):
+            return True
+    return False
+
+
+def public_export_violations(
+    g: CodeGraph,
+    scope_mods: set[str],
+    public_exports: Mapping[str, Sequence[str]],
+    *,
+    allow_internal_within_module: bool = True,
+    check_type_only: bool = True,
+    part_of: Optional[Callable[[str], str]] = None,
+) -> list[DeepImportBreak]:
+    """Detect deep imports into internal files of modules that declare `public_exports` entrypoints.
+
+    Uses persisted `(export ...)` metadata in `g.exports` to synthesize concrete entrypoint hints.
+    """
+    if not g.arch_parts:
+        _default_labels(g)
+
+    def _part(mod: str) -> str:
+        return part_of(mod) if part_of is not None else module_label(g, mod).part
+
+    # Pre-index entrypoint module IDs per target part for O(1) symbol lookup
+    ep_mods_by_part: dict[str, list[str]] = {}
+    for part_id, eps in public_exports.items():
+        ep_mods_by_part[part_id] = [
+            mod for mod in sorted(g.nodes)
+            if _matches_entrypoint(g, mod, eps)
+        ]
+
+    found: list[DeepImportBreak] = []
+    for src_mod in sorted(scope_mods):
+        src_part = _part(src_mod)
+        for edge in g.edges_from.get(src_mod, ()):
+            if edge.etype != "imports" or ":mock" in edge.flags:
+                continue
+            edge_type_only = ":type-only" in edge.flags
+            if edge_type_only and not check_type_only:
+                continue
+            tgt_mod = edge.target.split("::")[0]
+            if tgt_mod == src_mod or tgt_mod not in g.nodes:
+                continue
+            tgt_part = _part(tgt_mod)
+            if tgt_part not in public_exports:
+                continue
+            if allow_internal_within_module and src_part == tgt_part:
+                continue
+            eps = tuple(public_exports[tgt_part])
+            if not eps or _matches_entrypoint(g, tgt_mod, eps):
+                continue
+
+            imported = _edge_imported_names(edge)
+            if not imported:
+                imported = g.exports.get(tgt_mod, ())[:5]
+
+            ep_mods = ep_mods_by_part.get(tgt_part, ())
+            reexported_by: list[str] = []
+            public_symbols: list[str] = []
+            for ep_mod in ep_mods:
+                ep_syms = g.exports.get(ep_mod, ())
+                public_symbols.extend(sym for sym in ep_syms if sym not in public_symbols)
+                if imported and any(sym in ep_syms for sym in imported):
+                    reexported_by.append(_impact_file(g, ep_mod))
+
+            primary_ep = eps[0]
+            tgt_file = _impact_file(g, tgt_mod)
+            if reexported_by:
+                syms_str = ", ".join(imported[:3])
+                hint = (
+                    f"Import {syms_str} via public entrypoint '{reexported_by[0]}' "
+                    f"instead of internal path '{tgt_file}'."
+                )
+            else:
+                sample_pub = f" Existing public exports: {', '.join(public_symbols[:5])}." if public_symbols else ""
+                syms_prefix = f"'{', '.join(imported[:3])}' is" if imported else f"'{tgt_file}' is"
+                hint = (
+                    f"{syms_prefix} private to '{tgt_part}'. Re-export it from public entrypoint "
+                    f"'{primary_ep}' or use its public facade.{sample_pub}"
+                )
+
+            found.append(DeepImportBreak(
+                source=src_mod,
+                target=tgt_mod,
+                source_part=src_part,
+                target_part=tgt_part,
+                entrypoints=eps,
+                imported_symbols=imported,
+                code="ARCH004",
+                reason=f"Deep import into internal module '{tgt_file}' bypassing public entrypoint '{primary_ep}'",
+                hint=hint,
+                lines=edge.lines,
+                type_only=edge_type_only,
+            ))
+    return found
+
+
+def acyclic_violations(
+    g: CodeGraph,
+    scope_mods: Optional[set[str]] = None,
+    *,
+    scope: str = "modules",
+    rule_id: str = "acyclic",
+    globs: Sequence[str] = (),
+    part_filter: str = "*",
+    check_type_only: bool = True,
+    part_of: Optional[Callable[[str], str]] = None,
+    baseline_cycles: Sequence[tuple[str, tuple[str, ...], int]] = (),
+    include_known: bool = False,
+) -> list[CycleBreak]:
+    """Enforce acyclicity (Tarjan SCC |SCC| == 1) over projected `modules`, `layers`, or `files` graphs.
+
+    Implements the Cycle Ratchet Invariant: a grandfathered `(scope, members, edge_count)` baseline
+    entry covers an SCC only if `scc_members <= baseline_members` AND `edge_count <= baseline_edge_count`.
+    """
+    if not g.arch_parts:
+        _default_labels(g)
+
+    def _part(mod: str) -> str:
+        return part_of(mod) if part_of is not None else module_label(g, mod).part
+
+    mods = set(g.nodes.keys()) if scope_mods is None else (set(scope_mods) & set(g.nodes.keys()))
+    if globs:
+        mods = {
+            mod for mod in mods
+            if any(fnmatch.fnmatch(_impact_file(g, mod), pat) or fnmatch.fnmatch(mod, pat) for pat in globs)
+        }
+
+    def _proj_key(mod: str) -> Optional[str]:
+        if scope == "files":
+            return _impact_file(g, mod)
+        if scope in ("modules", "parts"):
+            p = _part(mod)
+            if part_filter != "*" and not fnmatch.fnmatch(p, part_filter):
+                return None
+            return p
+        if scope == "layers":
+            lbl = module_label(g, mod)
+            p = _part(mod)
+            if part_filter != "*" and not fnmatch.fnmatch(p, part_filter):
+                return None
+            if not lbl.layer or lbl.layer == "unassigned":
+                return None
+            return f"{p}#{lbl.layer}"
+        raise ValueError(f"Unsupported acyclic scope: {scope}")
+
+    adj: dict[str, set[str]] = {}
+    edge_samples: dict[tuple[str, str], list[tuple[str, str, tuple[int, ...]]]] = {}
+    nodes_set: set[str] = set()
+
+    for src_mod in sorted(mods):
+        u = _proj_key(src_mod)
+        if u is None:
+            continue
+        nodes_set.add(u)
+        for edge in g.edges_from.get(src_mod, ()):
+            if edge.etype != "imports" or ":mock" in edge.flags:
+                continue
+            if not check_type_only and ":type-only" in edge.flags:
+                continue
+            tgt_mod = edge.target.split("::")[0]
+            if tgt_mod == src_mod or tgt_mod not in mods:
+                continue
+            v = _proj_key(tgt_mod)
+            if v is None or v == u:
+                continue
+            if scope == "layers" and u.split("#", 1)[0] != v.split("#", 1)[0]:
+                continue
+            nodes_set.add(v)
+            adj.setdefault(u, set()).add(v)
+            edge_samples.setdefault((u, v), []).append((src_mod, tgt_mod, edge.lines))
+
+    sccs = [group for group in _strong_groups(sorted(nodes_set), adj) if len(group) > 1]
+    found: list[CycleBreak] = []
+    for group in sccs:
+        members = tuple(sorted(group))
+        member_set = set(members)
+        intra_pairs = [
+            (u, v) for u in members for v in sorted(adj.get(u, ())) if v in member_set
+        ]
+        edge_count = len(intra_pairs)
+        samples: list[tuple[str, str, tuple[int, ...]]] = []
+        for u, v in intra_pairs:
+            if edge_samples.get((u, v)):
+                samples.append(edge_samples[(u, v)][0])
+
+        is_known = any(
+            b_scope == scope and member_set.issubset(set(b_members)) and edge_count <= b_edges
+            for b_scope, b_members, b_edges in baseline_cycles
+        )
+        if is_known and not include_known:
+            continue
+
+        cycle_chain = " -> ".join([*members, members[0]])
+        found.append(CycleBreak(
+            rule_id=rule_id,
+            scope=scope,
+            members=members,
+            edge_count=edge_count,
+            sample_edges=tuple(samples),
+            code="ARCH005",
+            reason=f"Cyclic dependency in {scope} ({len(members)} members, {edge_count} edges): {cycle_chain}",
+            hint=f"Break the {scope} cycle ({cycle_chain}) by extracting shared contracts or inverting one dependency behind an abstract port.",
+            known=is_known,
+        ))
+    return found
 
 
 def _import_edges(g: CodeGraph, prefix: str) -> tuple[dict[str, str], set[str], dict[str, set[str]]]:
@@ -5418,8 +5889,9 @@ def _run_fact_command(g: CodeGraph, args: list[str], sexp_path: str, show_all: b
             return 2
         cmd_search(g, search_args[0], sexp_path, lines="--lines" in args)
     elif cmd == "boundaries":
-        target = args[1] if len(args) >= 2 else "all"
-        return cmd_boundaries(g, target, strict=strict) or 0
+        boundary_args = [argument for argument in args[1:] if argument != "--lines"]
+        target = boundary_args[0] if boundary_args else "all"
+        return cmd_boundaries(g, target, strict=strict, lines="--lines" in args) or 0
     elif cmd == "layers":
         cmd_layers(g)
     elif cmd == "cycles":

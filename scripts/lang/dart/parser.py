@@ -543,18 +543,26 @@ def _part_directive_imports(directives: list[DartDirective]) -> list[str]:
     ]
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _dart_language():
+    import tree_sitter_dart as _tsd
+    from tree_sitter import Language as _TreeSitterLanguage
+
+    return _TreeSitterLanguage(_tsd.language())
+
+
 def parse_dart_treesitter(
     path: str,
     content: str,
     repo: str,
     mtime: float,
 ) -> FileResult:
-    import tree_sitter_dart as _tsd
-    from tree_sitter import Language as _TreeSitterLanguage
     from tree_sitter import Parser
 
-    language = _TreeSitterLanguage(_tsd.language())
-    root = Parser(language).parse(content.encode("utf-8")).root_node
+    root = Parser(_dart_language()).parse(content.encode("utf-8")).root_node
     directives = _directives(root)
     type_entities = _type_entities(root)
     top_level = _top_level_entities(root)
