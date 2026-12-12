@@ -308,7 +308,9 @@ def _free_names(root: Node) -> set[str]:
 
 
 def go_file_names(content: str) -> GoFileNames:
-    root = Parser(_GO_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_go_language()).parse(content.encode("utf-8")).root_node
     package = next(
         (
             node_text(name)
