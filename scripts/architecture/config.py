@@ -27,13 +27,14 @@ takes the folders of the part that its dictionaries name.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 
 from .capabilities import CAPABILITIES, CapabilityRule, rules_from_toml
-from .declared import layers_from_order
-from .detect import DeclaredFile, ReadText, judge, part_kind, split_parts, c4_level
+from .declared import NotRead, layers_from_order
+from .detect import DeclaredFile, Part, ReadText, judge, part_kind, split_parts, c4_level
 from .target import target_layout
 from .library import Library
 from .plan import (
@@ -49,6 +50,11 @@ from .plan import (
 from .words import DEFAULT_SETTINGS, MatchSettings
 
 CONFIG_FILE = ".wingbox/config.yaml"
+# The keys of the file: the parts, read here, and the generators, read by scripts/generation.py.
+FILE_KEYS = ("parts", "generators")
+PART_KEYS = ("level", "style", "layers", "routing-root", "capabilities", "overlays", "declared", "order", "target")
+# A layer of `order` and the level of a part are written into the graph file as bare words.
+WORD = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 @dataclass(frozen=True)
@@ -224,6 +230,8 @@ def _order(value: Any, where: str) -> tuple[tuple[str, tuple[str, ...]], ...] | 
             return names
         if not names:
             return f"{where}: `order` layer {layer} names no folder"
+        if not WORD.fullmatch(layer):
+            return f"{where}: `order` layer name {layer!r}: a layer name has letters, digits, `_`, `.` and `-` only"
         if layer in seen_layers:
             return f"{where}: `order` names the layer {layer} twice"
         twice = [name for name in names if name.strip("/") in seen_folders]
@@ -232,7 +240,41 @@ def _order(value: Any, where: str) -> tuple[tuple[str, tuple[str, ...]], ...] | 
         seen_layers.add(layer)
         seen_folders.update(name.strip("/") for name in names)
         order.append((layer, names))
+    # A folder is the whole tree below it: a folder inside a listed folder would have two layers.
+    for inner in sorted(seen_folders):
+        outer = next((other for other in sorted(seen_folders) if other not in ("", ".") and inner.startswith(other + "/")), None)
+        if outer is not None:
+            return f"{where}: `order` names the folder {inner} and the folder {outer} that holds it: list one of them"
     return tuple(order)
+
+
+def layer_names(folders: tuple[str, ...]) -> dict[str, str]:
+    """A layer name for each folder of an `order:` list that is written from the folders of a part: the
+    name of the folder, `root` for the files directly in the part ("."). What a layer name cannot hold
+    becomes `-` (`(shop)` is `shop`), and a number is added where two folders would share a name."""
+    names: dict[str, str] = {}
+    for folder in sorted(folders, key=lambda item: item == "."):   # the folders first: one may be named root
+        name = "root" if folder == "." else re.sub(r"[^A-Za-z0-9_.-]+", "-", folder).strip("-") or "layer"
+        if folder == "." and name in names.values():
+            name = "root-files"
+        base, number = name, 2
+        while name in names.values():
+            name, number = f"{base}-{number}", number + 1
+        names[folder] = name
+    return names
+
+
+def _part_folder(key: Any) -> Optional[str]:
+    """The folder a part key names, relative to the repository root with `/` between folders: "." is the
+    root, `./src` and `src/` are `src`. None for a key that names no folder inside the repository."""
+    if not isinstance(key, str) or not key or _leaves_repository(key):
+        return None
+    return "/".join(segment for segment in key.split("/") if segment not in ("", ".")) or "."
+
+
+def _leaves_repository(path: str) -> bool:
+    """True for a path that is not relative to the repository root or climbs out of it."""
+    return path.startswith(("/", "\\")) or bool(re.match(r"[A-Za-z]:", path)) or ".." in re.split(r"[/\\]", path)
 
 
 def parse_config(text: str, library: Library) -> ConfigResult:
@@ -243,12 +285,24 @@ def parse_config(text: str, library: Library) -> ConfigResult:
         return ConfigErr(f"{CONFIG_FILE} needs PyYAML: python3 -m pip install -r requirements.txt")
     try:
         data = yaml.safe_load(text)
-        lines = _key_lines(yaml.compose(text))
+        node = yaml.compose(text)
     except yaml.YAMLError as error:
         return ConfigErr(f"{CONFIG_FILE} is not valid YAML: {error}")
+    except RecursionError:
+        return ConfigErr(f"{CONFIG_FILE} is not valid YAML: its brackets or blocks are nested too deep")
+    twice = _duplicate_key(node)
+    if twice is not None:
+        return ConfigErr(f"{CONFIG_FILE} line {twice[1]}: the key {twice[0]} is written twice (first on line "
+                         f"{twice[2]}): YAML would keep the last one and drop the other")
+    lines = _key_lines(node)
     data = {} if data is None else data
     if not isinstance(data, dict):
         return ConfigErr(f"{CONFIG_FILE} line 1: expected a mapping with `parts`")
+    allowed_file_keys = set(FILE_KEYS) | {"version", "arch"}
+    extra = [key for key in data if key not in allowed_file_keys]
+    if extra:
+        return ConfigErr(f"{CONFIG_FILE} line {lines.get((str(extra[0]),), 1)}: unknown key {extra[0]!r}; "
+                         "the keys of the file are " + " and ".join(f"`{key}`" for key in FILE_KEYS))
     raw_version = data.get("version", 1)
     if not isinstance(raw_version, int) or isinstance(raw_version, bool) or raw_version not in (1, 2):
         return ConfigErr(f"{CONFIG_FILE} line {lines.get(('version',), 1)}: `version` must be 1 or 2")
@@ -266,24 +320,41 @@ def parse_config(text: str, library: Library) -> ConfigResult:
         return ConfigErr(f"{CONFIG_FILE} line {lines.get(('parts',), 1)}: `parts` must map each part folder to its style")
     known = {style.id for style in library.styles} | {alias for style in library.styles for alias in style.aliases}
     parts: list[PartConfig] = []
+    listed: dict[str, Any] = {}   # part folder -> the key that named it
     for path, entry in data["parts"].items():
-        where = f"{CONFIG_FILE} line {lines.get(('parts', str(path)), lines.get(('parts',), 1))}: part {path}"
-        if not isinstance(path, str) or path.startswith("/") or ".." in path.split("/"):
+        line = lines.get(("parts", str(path)), lines.get(("parts",), 1))
+        where = f"{CONFIG_FILE} line {line}: part {path}"
+        folder = _part_folder(path)
+        if folder is None:
             return ConfigErr(f"{where}: the part must be a folder relative to the repository root")
+        if folder in listed:
+            return ConfigErr(f"{where}: the folder {folder} is listed twice, as {listed[folder]} and as {path}")
+        listed[folder] = path
         if not isinstance(entry, dict):
             return ConfigErr(f"{where}: expected a mapping with `style`")
+        unknown_keys = [key for key in entry if key not in PART_KEYS]
+        if unknown_keys:
+            return ConfigErr(
+                f"{CONFIG_FILE} line {lines.get(('parts', str(path), str(unknown_keys[0])), line)}: part {path}: "
+                f"unknown key {unknown_keys[0]!r}; use " + ", ".join(PART_KEYS)
+            )
         style = entry.get("style")
-        if style not in known | {DECLARED, NO_STYLE, UNDETERMINED}:
+        if not isinstance(style, str) or style not in known | {DECLARED, NO_STYLE, UNDETERMINED}:
             return ConfigErr(
                 f"{where}: unknown style {style!r}; use one of "
                 + ", ".join(sorted(known | {DECLARED, NO_STYLE, UNDETERMINED}))
             )
         resolved = library.style(style)
         style_id = resolved.id if resolved else str(style)
+        level = entry.get("level")
+        level = "" if level is None else level
+        if not isinstance(level, str) or (level and not WORD.fullmatch(level)):
+            return ConfigErr(f"{where}: `level` is one word: system, container or component")
         layers_value = entry.get("layers") or {}
         if not isinstance(layers_value, dict):
             return ConfigErr(f"{where}: `layers` must map a layer to folder names")
         layers: list[tuple[str, tuple[str, ...]]] = []
+        layer_of_folder: dict[str, str] = {}
         for layer, folders in layers_value.items():
             if resolved is None or resolved.layer(str(layer)) is None:
                 valid = ", ".join(layer.id for layer in resolved.layers) if resolved else "none"
@@ -291,6 +362,11 @@ def parse_config(text: str, library: Library) -> ConfigResult:
             names = _names(folders, f"{where}: layers.{layer}")
             if isinstance(names, str):
                 return ConfigErr(names)
+            for name in names:
+                other = layer_of_folder.setdefault(name.strip("/"), str(layer))
+                if other != str(layer):
+                    return ConfigErr(f"{where}: `layers` lists the folder {name} under {other} and under {layer}: "
+                                     "a folder has one layer")
             layers.append((str(layer), names))
         target = entry.get("target", [])
         if not isinstance(target, list) or not all(isinstance(item, dict) and "folder" in item for item in target):
@@ -310,6 +386,10 @@ def parse_config(text: str, library: Library) -> ConfigResult:
             return ConfigErr(routing)
         if isinstance(declared, str):
             return ConfigErr(declared)
+        outside = [name for name in declared if _leaves_repository(name)]
+        if outside:
+            return ConfigErr(f"{where}: declared {outside[0]!r} must be a file inside the repository: "
+                             "a path relative to its root, without `..`")
         order: tuple[tuple[str, tuple[str, ...]], ...] | str = ()
         if entry.get("order") is not None:
             if style != DECLARED:
@@ -318,7 +398,7 @@ def parse_config(text: str, library: Library) -> ConfigResult:
             if isinstance(order, str):
                 return ConfigErr(order)
         parts.append(PartConfig(
-            path=path.strip("/") or ".", style=style_id, level=str(entry.get("level", "")),
+            path=folder, style=style_id, level=level,
             layers=tuple(layers), routing_root=routing, declared=declared, overlays=overlays, capabilities=capabilities,
             target=tuple(
                 TargetEntry(str(item.get("layer", "")), str(item.get("block", "")), str(item["folder"]),
@@ -647,20 +727,48 @@ def _parse_arch(raw: Any, lines: dict[tuple[str, ...], int]) -> ArchConfig | str
 
 
 def _key_lines(node: Any) -> dict[tuple[str, ...], int]:
-    """Line (1-based) of the `parts` key and of each part key in the composed YAML document."""
+    """Line (1-based) of each key of the file, of each part key and of each key of a part in the composed
+    YAML document: ("parts",), ("parts", <part>), ("parts", <part>, <key>)."""
     lines: dict[tuple[str, ...], int] = {}
     if node is None or not hasattr(node, "value") or not isinstance(node.value, list):
         return lines
     for key, value in node.value if node.tag.endswith(":map") else ():
-        kval = getattr(key, "value", None)
-        if kval in ("version", "arch"):
-            lines[(str(kval),)] = key.start_mark.line + 1
-        elif kval == "parts":
-            lines[("parts",)] = key.start_mark.line + 1
-            if value.tag.endswith(":map"):
-                for part_key, _entry in value.value:
-                    lines[("parts", str(part_key.value))] = part_key.start_mark.line + 1
+        lines[(str(getattr(key, "value", "")),)] = key.start_mark.line + 1
+        if getattr(key, "value", None) == "parts" and value.tag.endswith(":map"):
+            for part_key, entry in value.value:
+                lines[("parts", str(part_key.value))] = part_key.start_mark.line + 1
+                for entry_key, _value in entry.value if entry.tag.endswith(":map") else ():
+                    lines[("parts", str(part_key.value), str(entry_key.value))] = entry_key.start_mark.line + 1
     return lines
+
+
+def _duplicate_key(root: Any) -> Optional[tuple[str, int, int]]:
+    """(key, its line, the line of the first one) of the first key that one mapping of the composed YAML
+    document holds twice, at any depth: the YAML loader keeps the last one and says nothing."""
+    found: list[tuple[int, str, int]] = []
+    seen: set[int] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node is None or id(node) in seen or not isinstance(getattr(node, "value", None), list):
+            continue
+        seen.add(id(node))   # an alias names a node a second time
+        first: dict[tuple[str, str], int] = {}
+        for item in node.value:
+            if not isinstance(item, tuple):   # a sequence
+                stack.append(item)
+                continue
+            key, value = item
+            stack.append(value)
+            if isinstance(key.value, str):
+                name = (key.tag, key.value)
+                if name in first:
+                    found.append((key.start_mark.line + 1, key.value, first[name]))
+                first.setdefault(name, key.start_mark.line + 1)
+    if not found:
+        return None
+    line, key, before = min(found)
+    return repr(key), line, before
 
 
 def _capabilities(value: Any, style: Any, where: str) -> tuple[CapabilityRule, ...] | str:
@@ -688,17 +796,23 @@ def plan_from_config(
     config: ConfigOk, paths: tuple[str, ...], read_text: ReadText, library: Library,
     settings: MatchSettings = DEFAULT_SETTINGS,
 ) -> RepositoryPlan:
-    """The plan the configuration states; parts are the configured folders."""
+    """The plan the configuration states; parts are the configured folders.
+
+    A listed part that holds no source file stays in the plan, with no file, and is named in `empty`:
+    the config states it, so it is neither dropped nor passed over in silence.
+    """
     roots = tuple(sorted({"" if part.path == "." else part.path for part in config.parts}, key=lambda r: (-len(r), r)))
     # Split the files by the configured folders: each folder is a part root.
     by_root = {("" if part.path == "." else part.path): part for part in config.parts}
     parts = {part.path: part for part in split_parts(paths, library, roots=roots)}
     plans: list[PartPlan] = []
+    empty: list[str] = []
     for root in sorted(by_root):
         entry = by_root[root]
         part = parts.get(entry.path)
         if part is None:
-            continue
+            part = Part(path=entry.path, manifests=(), files=(), judged=())
+            empty.append(entry.path)
         level = entry.level or c4_level(part, paths, library, read_text)
         base = PartPlan(
             path=entry.path, kind=part_kind(part), level=level, files=len(part.judged), style=entry.style,
@@ -729,7 +843,7 @@ def plan_from_config(
         else:
             layers, routing = layer_folders(style, part, settings, library, cqrs="cqrs" in entry.overlays)
             plans.append(replace(base, layers=layers, routing_root=routing))
-    return RepositoryPlan(parts=tuple(plans), roots=roots)
+    return RepositoryPlan(parts=tuple(plans), roots=roots, empty=tuple(empty))
 
 
 # ---------------------------------------------------------------------------
@@ -737,14 +851,46 @@ def plan_from_config(
 # ---------------------------------------------------------------------------
 
 
-def _quote(value: str) -> str:
-    plain = (
-        bool(value)
-        and (value[0].isalnum() or value[0] in "_/")
-        and all(c.isalnum() or c in "-_./@+" for c in value)
-        and value not in ("yes", "no", "true", "false", "null")
+# Bare words that YAML 1.1 reads as a boolean, null or a number, in any case.
+_YAML_WORDS = frozenset({"yes", "no", "true", "false", "null", "on", "off", "y", "n", ".inf", ".nan"})
+
+
+def _printable(char: str) -> bool:
+    """True for a character YAML takes as it is in a comment or a quoted text (no control character, no
+    line break, no byte order mark, no surrogate)."""
+    code = ord(char)
+    return (0x20 <= code <= 0x7E or (0xA0 <= code <= 0xD7FF and code not in (0x2028, 0x2029))
+            or (0xE000 <= code <= 0xFFFD and code != 0xFEFF) or 0x10000 <= code <= 0x10FFFF)
+
+
+def _plain(value: str) -> bool:
+    """True when YAML reads the bare text as this very string: it starts with a letter, `_`, `.` or `/`
+    and is no word for a boolean, null or a number (2024, 1_0, on, Null and @scope are not plain)."""
+    return (
+        bool(value) and (value[0].isalpha() or value[0] in "_./") and all(c.isalnum() or c in "-_./@+" for c in value)
+        and value.lower() not in _YAML_WORDS and not (value[0] == "." and value[1:2].isdigit())
     )
-    return value if plain else '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _quote(value: str) -> str:
+    """A YAML scalar that reads back as `value`: bare when that is safe, else double-quoted with escapes."""
+    if _plain(value) and not value.startswith("@"):
+        return value
+    escaped = []
+    for char in value:
+        code = ord(char)
+        if char in '"\\':
+            escaped.append("\\" + char)
+        elif _printable(char):
+            escaped.append(char)
+        else:
+            escaped.append(f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}")
+    return '"' + "".join(escaped) + '"'
+
+
+def _comment(text: str) -> str:
+    """Text for a YAML comment: a character YAML refuses there, or one that would end the line, becomes a space."""
+    return "".join(char if _printable(char) else " " for char in text)
 
 
 def _flow(values: tuple[str, ...]) -> str:
@@ -790,6 +936,9 @@ def config_header(library: Library, generated: str) -> list[str]:
         "#   {forbidden_in: [layers]}; an entry replaces the style's rule for that capability.",
         "# - overlays, routing-root, target: found by init; target is the style's full layout,",
         "#   informative.",
+        "# - The build checks the file and stops on what it cannot take: a key not named here, a key or",
+        "#   a part folder written twice, a folder under two layers, a layer name of `order` with other",
+        "#   characters than letters, digits, _ . and -. `generators:` next to `parts:` is kept as it is.",
         "# - Known rule breaks accepted on purpose are in .wingbox/baseline.sexp (align --learn).",
         "# - After any change run `wingbox build` and `wingbox boundaries`: no new violation may appear.",
         "# - Unsure where something belongs? Run `wingbox align --learn` (or `wingbox learn`) and answer",
@@ -946,7 +1095,7 @@ def render_config(
                 for layer in table.layers:
                     lines.append(f"      - {_quote(layer.name)}: {_flow(layer.folders)}")
             for item in part.declared.not_read:
-                lines.append(f"    # {item.file}: not read ({item.reason})")
+                lines.append(_comment(f"    # {item.file}: not read ({item.reason})"))
         if part.overlays:
             lines.append(f"    overlays: {_flow(part.overlays)}")
         if part.routing_root:
@@ -965,7 +1114,7 @@ def render_config(
                     else f"{f.folder}: learned from advice {f.via}"
                     for f in folders if f.match == "learned"
                 ]
-                note = f"   # {'; '.join(notes)}" if notes else ""
+                note = _comment(f"   # {'; '.join(notes)}") if notes else ""
                 lines.append(f"      {layer}: {_flow(tuple(f.folder for f in folders))}{note}")
         if part.capabilities:
             lines.append("    capabilities:   # where the part allows SQL, HTTP, the framework...; replaces the style's rule")
@@ -983,14 +1132,105 @@ def render_config(
                 lines.append(f"      - {{layer: {item.layer}{block}, folder: {_quote(item.folder)}, {where}}}")
     small = [part.path for part in plan.parts if part.state == "not-judged"]
     if small:
-        lines.append(f"# not judged (fewer than {library.index.min_source_files} source files): {', '.join(small)}")
+        lines.append(_comment(f"# not judged (fewer than {library.index.min_source_files} source files): {', '.join(small)}"))
     if arch is not None:
         lines.append("")
         lines.extend(render_arch_config(arch))
     return "\n".join(lines) + "\n"
 
 
-def read_config(read_text: ReadText, library: Library) -> Optional[ConfigResult]:
-    """The configuration of the repository, or None when there is no config file."""
+def read_config(read_text: Callable[[str], "str | None | NotRead"], library: Library) -> Optional[ConfigResult]:
+    """The configuration of the repository, or None when there is no config file.
+
+    A file that is there and cannot be read (repository.file_reader says why) is an error, as invalid
+    YAML is: the rules it states are never replaced by detection.
+    """
     text = read_text(CONFIG_FILE)
+    if isinstance(text, NotRead):
+        return ConfigErr(f"{CONFIG_FILE} cannot be read: {text.reason}")
     return None if text is None else parse_config(text, library)
+
+
+def refused_config(text: str, library: Library) -> Optional[str]:
+    """Why Wingbox must not write `text` as .wingbox/config.yaml: the error its own check gives, or None.
+
+    Every writer of the file asks before it replaces the file, so that Wingbox never leaves a config
+    that the next build refuses.
+    """
+    result = parse_config(text, library)
+    return result.error if isinstance(result, ConfigErr) else None
+
+
+def kept_keys(existing: str) -> str:
+    """The text of the keys of a config file that `render_config` does not write (`generators:`), as the
+    file has it, with the comment lines right above each key: a writer that renders the parts anew puts
+    this text after them, so that it replaces the parts and nothing else. "" for a file that is not a
+    YAML mapping."""
+    try:
+        import yaml
+    except ImportError:
+        return ""
+    try:
+        node, data = yaml.compose(existing), yaml.safe_load(existing)
+    except (yaml.YAMLError, RecursionError):
+        return ""
+    if node is None or node.id != "mapping" or not isinstance(data, dict):
+        return ""
+    lines = existing.split("\n")
+    starts = [key.start_mark.line for key, _value in node.value] + [len(lines)]
+    kept: list[str] = []
+    for index, (key, _value) in enumerate(node.value):
+        if key.value == "parts" or not isinstance(key.value, str) or key.value not in data:
+            continue
+        if key.start_mark.column:   # a key inside braces: its value is written again, block style
+            kept.append(yaml.safe_dump({key.value: data[key.value]}, sort_keys=False).rstrip("\n"))
+            continue
+        first = starts[index]
+        while first > 0 and lines[first - 1].startswith("#") and not lines[first - 1].startswith((HEADER_MARK, "# not judged (")):
+            first -= 1
+        block = lines[max(first, _header_end(lines)):starts[index + 1]]
+        while block and (not block[-1].strip() or block[-1].startswith("#")):
+            block.pop()   # the comments above the next key go with that key
+        kept.append("\n".join(block))
+    return "".join(block + "\n" for block in kept if block)
+
+
+def _header_end(lines: list[str]) -> int:
+    """Index after the instruction header: the comment lines the file starts with."""
+    index = 0
+    while index < len(lines) and lines[index].startswith("#"):
+        index += 1
+    return index
+
+
+_NO_PARTS_LINE = re.compile(r"parts:\s*\{\s*\}\s*(#.*)?")
+
+
+def add_parts(existing: str, rendered: str) -> str:
+    """The text of a config file with the parts of `rendered` (a text of render_config) added at the end
+    of its `parts:` mapping, before whatever follows it (a closing comment, `generators:`); `parts: {}`,
+    as init writes it for a repository without a part to declare, is opened first."""
+    block = rendered.split("parts:\n", 1)[1].rstrip("\n").split("\n")
+    lines = ["parts:" if _NO_PARTS_LINE.fullmatch(line) else line for line in existing.rstrip("\n").split("\n")]
+    last = start = next((index for index, line in enumerate(lines) if re.match(r"parts:(\s|$)", line)), len(lines) - 1)
+    for index in range(start + 1, len(lines)):
+        if lines[index].strip() and lines[index][0] not in " \t#":
+            break   # the next key of the file
+        if lines[index].strip() and lines[index][0] in " \t":
+            last = index   # a line of the parts
+    return "\n".join([*lines[:last + 1], *block, *lines[last + 1:]]) + "\n"
+
+
+def declares_parts(text: str) -> bool:
+    """True for the text of a project config: a YAML mapping with the key `parts`. A file with other keys
+    only (`defaults:`, the favourite styles of a person in the home folder) is not one. Text that is not
+    valid YAML counts as one, so that its error is reported and not passed over."""
+    try:
+        import yaml
+    except ImportError:
+        return True
+    try:
+        data = yaml.safe_load(text)
+    except (yaml.YAMLError, RecursionError):
+        return True
+    return isinstance(data, dict) and "parts" in data

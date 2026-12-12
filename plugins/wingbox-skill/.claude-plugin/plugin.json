@@ -1,12 +1,12 @@
 {
   "name": "wingbox",
-  "version": "0.19.1",
+  "version": "0.19.2",
   "description": "A map of your codebase for coding agents: what a change touches, where a symbol is used.",
   "author": {
     "name": "Aileron Technologies",
     "url": "https://wingbox.dev"
   },
-  "homepage": "https://wingbox.dev",
+  "homepage": "https://platform.aileron-tech.com",
   "repository": "https://github.com/aileron-tech/wingbox",
   "license": "MIT",
   "keywords": [
@@ -16,7 +16,6 @@
     "dependency-graph",
     "code-search",
     "architecture",
-    "local-first",
     "mcp",
     "monorepo",
     "large-codebase",
@@ -25,6 +24,15 @@
     "refactoring",
     "code-navigation"
   ],
-  "icon": "./assets/icon.png",
-  "privacyPolicyUrl": "https://github.com/aileron-tech/wingbox/blob/main/docs/store/PRIVACY.md"
+  "icon": "./.claude-plugin/icon.png",
+  "privacyPolicyUrl": "https://platform.aileron-tech.com/privacy",
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "Aileron API key",
+      "description": "Your shared MCP API key from https://platform.aileron-tech.com",
+      "required": true,
+      "sensitive": true
+    }
+  }
 }

@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "skills": {
+    "wingbox-setup": ["package_routes", "cli_help", "legacy_initialize"],
+    "wingbox-cli": ["cli_build", "cli_impact", "cli_source", "cli_git_changes"],
+    "wingbox": ["tool_inventory", "build_graph", "analyze_impact", "describe_module", "list_files", "read_source", "search_source", "find_definitions", "find_usages", "list_dependencies", "trace_calls", "list_layers", "check_boundaries", "query_graph", "history_unavailable", "outside_source_denied", "recovery"]
+  },
+  "files": {
+    "pricing.py": "REVIEW_DISCOUNT = 5\n\ndef calculate_total(subtotal: int) -> int:\n    return max(0, subtotal - REVIEW_DISCOUNT)\n",
+    "checkout.py": "from pricing import calculate_total\n\ndef prepare_checkout(subtotal: int) -> int:\n    return calculate_total(subtotal)\n",
+    "test_pricing.py": "from pricing import calculate_total\n\ndef test_total_applies_review_discount() -> None:\n    assert calculate_total(25) == 20\n"
+  },
+  "tools": [
+    {"tool":"build_graph","arguments":{},"contains":["graph"]},
+    {"tool":"analyze_impact","arguments":{"target":"pricing.py"},"contains":["checkout.py","test_pricing.py"]},
+    {"tool":"describe_module","arguments":{"module":"pricing"},"contains":["calculate_total","pricing.py"]},
+    {"tool":"list_files","arguments":{},"contains":["pricing.py","checkout.py","test_pricing.py"]},
+    {"tool":"read_source","arguments":{"target":"pricing.py::calculate_total"},"contains":["def calculate_total","REVIEW_DISCOUNT"]},
+    {"tool":"search_source","arguments":{"pattern":"REVIEW_DISCOUNT"},"contains":["pricing.py","REVIEW_DISCOUNT"]},
+    {"tool":"find_definitions","arguments":{"name":"calculate_total","kind":"function"},"contains":["calculate_total","pricing"]},
+    {"tool":"find_usages","arguments":{"symbol":"calculate_total"},"contains":["checkout.py","test_pricing.py"]},
+    {"tool":"list_dependencies","arguments":{"module":"checkout","direction":"out"},"contains":["pricing"]},
+    {"tool":"trace_calls","arguments":{"function":"calculate_total","direction":"in"},"contains":["module-level","checkout","test_pricing"],"assessment":"module_level_fallback"},
+    {"tool":"list_layers","arguments":{},"contains":["layer-group","pricing","test_pricing"]},
+    {"tool":"check_boundaries","arguments":{"scope":"all"},"contains":["boundaries-not-checked","too-few-files"],"assessment":"not_checked_for_three_file_fixture"},
+    {"tool":"query_graph","arguments":{"expression":"(files (rdeps \"pricing\" 1))"},"contains":["checkout.py","test_pricing.py"]}
+  ]
+}

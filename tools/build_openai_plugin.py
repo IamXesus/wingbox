@@ -3,7 +3,7 @@
 
     python3 tools/build_openai_plugin.py [--out DIR]    (default DIR: dist)
 
-writes two archives from plugins/wingbox, in the Codex layout that
+writes local archives from plugins/wingbox and a hosted archive from plugins/wingbox-skill, in the Codex layout that
 `codex plugin add` installs (.codex-plugin/plugin.json at the archive root):
 
 - wingbox-openai-plugin-<version>.zip: skills only. The wingbox skill and the
@@ -13,7 +13,10 @@ writes two archives from plugins/wingbox, in the Codex layout that
   local stdio server `wingbox mcp`. Local MCP submissions are open only to
   allowlisted organizations; keep it for that.
 
-Neither archive holds the Claude Code manifest or its hooks; their README.md is docs/store/openai-package-README.md. The
+The -hosted.zip archive declares HTTPS and public-client OAuth without a secret.
+Its metadata version is independent of the local CLI release.
+
+No archive holds the Claude Code manifest or its hooks; their README.md is docs/store/openai-package-README.md. The
 archives are not committed. The build refuses a stale plugin folder: run
 `python3 tools/sync_plugin.py` first.
 """
@@ -61,15 +64,32 @@ def _add(archive: zipfile.ZipFile, name: str, content: bytes) -> None:
     archive.writestr(info, content)
 
 
-def build(plugin: Path, target: Path, with_mcp: bool) -> Path:
+def build(plugin: Path, target: Path, with_mcp: bool, readme: Path = PACKAGE_README) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(target, "w") as archive:
         _add(archive, CODEX_MANIFEST.as_posix(), manifest_for(plugin, with_mcp))
         if with_mcp:
             _add(archive, ".mcp.json", (plugin / "codex.mcp.json").read_bytes())
-        _add(archive, "README.md", PACKAGE_README.read_bytes())
+        _add(archive, "README.md", readme.read_bytes())
         for path in package_files(plugin):
             _add(archive, path.as_posix(), (plugin / path).read_bytes())
+    return target
+
+
+def build_hosted(target: Path) -> Path:
+    """Assemble separate OpenAI metadata with the shared hosted workflow."""
+    metadata = REPO / sync_plugin.CODEX_HOSTED_PATH
+    resources = REPO / sync_plugin.SKILL_PLUGIN_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(target, "w") as archive:
+        _add(archive, CODEX_MANIFEST.as_posix(), manifest_for(metadata, True))
+        _add(archive, ".mcp.json", (metadata / "codex.mcp.json").read_bytes())
+        _add(archive, "README.md", (metadata / "README.md").read_bytes())
+        for path in package_files(resources):
+            source = REPO / "docs/store/openai-hosted-SKILL.md" if path == sync_plugin.SKILL_DIR / "SKILL.md" else resources / path
+            _add(archive, path.as_posix(), source.read_bytes())
+        for name, source_name in (("wingbox-cli", "openai-cli-SKILL.md"), ("wingbox-setup", "openai-setup-SKILL.md")):
+            _add(archive, f"skills/{name}/SKILL.md", (REPO / "docs/store" / source_name).read_bytes())
     return target
 
 
@@ -80,16 +100,19 @@ def main(args: list[str]) -> int:
     elif args:
         print(__doc__, file=sys.stderr)
         return 2
-    stale = sync_plugin.stale_files(REPO)
+    stale = [bundle.path / path for bundle in sync_plugin.BUNDLES
+             for path in sync_plugin.stale_files(REPO, bundle)]
     if stale:
         for path in stale:
-            print(f"stale {sync_plugin.PLUGIN_PATH / path}", file=sys.stderr)
+            print(f"stale {path}", file=sys.stderr)
         print("run: python3 tools/sync_plugin.py", file=sys.stderr)
         return 1
     version = sync_plugin.latest_release(REPO)[0]   # the release the plugin pins
     for suffix, with_mcp in (("", False), ("-local-mcp", True)):
         path = build(PLUGIN, out / f"wingbox-openai-plugin-{version}{suffix}.zip", with_mcp)
         print(path)
+    hosted = json.loads((REPO / sync_plugin.CODEX_HOSTED_PATH / CODEX_MANIFEST).read_text(encoding="utf-8"))
+    print(build_hosted(out / f"wingbox-openai-plugin-{hosted['version']}-hosted.zip"))
     return 0
 
 

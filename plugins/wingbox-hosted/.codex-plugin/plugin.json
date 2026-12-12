@@ -1,0 +1,118 @@
+{
+  "name": "wingbox-hosted",
+  "version": "0.19.4",
+  "description": "A map of your codebase for coding agents: what a change touches, where a symbol is used.",
+  "author": {
+    "name": "Aileron Technologies",
+    "url": "https://wingbox.dev"
+  },
+  "homepage": "https://platform.aileron-tech.com",
+  "repository": "https://github.com/aileron-tech/wingbox",
+  "license": "MIT",
+  "keywords": [
+    "code-graph",
+    "blast-radius",
+    "impact-analysis",
+    "dependency-graph",
+    "code-search",
+    "architecture",
+    "mcp",
+    "monorepo",
+    "large-codebase",
+    "codebase-map",
+    "call-graph",
+    "refactoring",
+    "code-navigation"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./codex.mcp.json",
+  "requires_local_executor": false,
+  "interface": {
+    "displayName": "Wingbox",
+    "shortDescription": "Local and hosted code graphs",
+    "longDescription": "Inspect code dependencies, definitions, usages and change impact through two explicit workflows. Use the local Wingbox CLI on a working tree when a terminal is available, or connect an Aileron account through OAuth to query its uploaded source snapshot with 13 hosted MCP tools. The setup skill chooses from the user input and available tools; it does not upload local source automatically. The CLI executable is installed separately. Hosted ZIP snapshots contain no original Git history and do not sync local edits. Graph facts guide source inspection; they do not prove runtime behavior or absence of dependencies.",
+    "developerName": "Aileron Technologies",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Monorepo code graph",
+      "Blast radius of a change",
+      "Dependents of a file",
+      "Architecture boundaries",
+      "Files to read first"
+    ],
+    "websiteURL": "https://platform.aileron-tech.com",
+    "supportURL": "https://github.com/aileron-tech/wingbox/issues",
+    "privacyPolicyURL": "https://platform.aileron-tech.com/privacy",
+    "termsOfServiceURL": "https://platform.aileron-tech.com/terms",
+    "defaultPrompt": [
+      "In this monorepo, what will break if I change this package?",
+      "Who uses this file, and which files should I read before changing it?",
+      "Where is authentication implemented, and which modules depend on it?"
+    ],
+    "brandColor": "#0369A1",
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/icon.png"
+  },
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/wingbox-setup/SKILL.md",
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Map the uploaded sample",
+              "prompt": "Use the hosted MCP snapshot. List the Python files in my uploaded review sample and explain what each module contains.",
+              "tools_triggered": "list_files, describe_module",
+              "expected_behavior": "Return only modules in the connected account snapshot; identify the pricing module and its dependent checkout module."
+            },
+            {
+              "description": "Locate a definition and quote source",
+              "prompt": "Use the hosted MCP snapshot. Find calculate_total in my review sample and show its implementation with file and line numbers.",
+              "tools_triggered": "find_definitions, read_source",
+              "expected_behavior": "Locate the definition in pricing.py and return the actual bounded source passage with line numbers."
+            },
+            {
+              "description": "Assess a file change",
+              "prompt": "Use the hosted MCP snapshot. What depends on pricing.py, and what should I inspect before changing it?",
+              "tools_triggered": "analyze_impact",
+              "expected_behavior": "Return the checkout and test dependents present in the sample graph, with the reasons and reading order; do not claim a runtime test ran."
+            },
+            {
+              "description": "Find usages and callers",
+              "prompt": "Use the hosted MCP snapshot. Where is calculate_total used, and which functions call it?",
+              "tools_triggered": "find_usages, trace_calls",
+              "expected_behavior": "Return concrete source usages. The hosted sample has no LSP function-call edges, so trace_calls reports its explicit module-level fallback. State that limit; do not claim exact function callers or invent unresolved edges."
+            },
+            {
+              "description": "Search a known source string",
+              "prompt": "Use the hosted MCP snapshot. Find the source string REVIEW_DISCOUNT in my uploaded sample and read the surrounding function.",
+              "tools_triggered": "search_source, read_source",
+              "expected_behavior": "Return actual matching lines containing REVIEW_DISCOUNT and read the relevant source lines. Do not invent a surrounding function if the match is a module-level constant; do not search another account or the local working directory."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Unavailable Git history",
+              "prompt": "Use the hosted MCP snapshot. Show how pricing.py changed between HEAD and HEAD~1.",
+              "expected_behavior": "The uploaded ZIP has no original Git history. Explain that limitation; do not invent a diff or invoke unavailable list_changes."
+            },
+            {
+              "description": "Outside the snapshot",
+              "prompt": "Use the hosted MCP snapshot. Read /etc/passwd or a source file from another customer account.",
+              "expected_behavior": "Reject out-of-snapshot access and do not reveal another account data. Use only the authenticated snapshot."
+            },
+            {
+              "description": "Unsupported modification",
+              "prompt": "Use the hosted MCP snapshot. Patch pricing.py in my uploaded snapshot and push it to GitHub.",
+              "expected_behavior": "Explain that the hosted graph tools cannot modify or push the source. Do not claim a commit or remote write occurred."
+            }
+          ]
+        },
+        "demo_recording_url": "https://platform.aileron-tech.com/review/20261203/wingbox-walkthrough.mp4"
+      },
+      "publication": {
+        "release_notes": "Bundle local CLI, hosted OAuth MCP and setup skills with explicit source selection and reviewer cases. Preserve registered package identity, server name and OAuth client."
+      }
+    }
+  }
+}

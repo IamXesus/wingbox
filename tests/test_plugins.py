@@ -162,7 +162,7 @@ class SkillCopyTest(unittest.TestCase):
             for name in ("SKILL.md", "LICENSE", "pyproject.toml"):
                 (copy / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO / name, copy / name)
-            for folder in ("references", "plugins", "tools"):
+            for folder in ("references", "plugins", "tools", "docs"):
                 shutil.copytree(REPO / folder, copy / folder)
             (copy / "SKILL.md").write_text((REPO / "SKILL.md").read_text(encoding="utf-8") + "\nNew line.\n", encoding="utf-8")
             pyproject = (copy / "pyproject.toml").read_text(encoding="utf-8")
@@ -194,7 +194,7 @@ class NoGitTest(unittest.TestCase):
             copy.mkdir()
             for name in ("pyproject.toml", "SKILL.md", "LICENSE"):
                 shutil.copy(REPO / name, copy / name)
-            for folder in ("references", "plugins", "tools"):
+            for folder in ("references", "plugins", "tools", "docs"):
                 shutil.copytree(REPO / folder, copy / folder)
             env = {k: v for k, v in os.environ.items() if k != "WINGBOX_RELEASE"}
             env["GIT_CEILING_DIRECTORIES"] = tmp
@@ -268,88 +268,73 @@ DIRECTORY_SUFFIXES = {".md", ".txt", ".json", ".yaml", ".yml", ".png", ".jpg", "
 
 
 class SkillBundleTest(unittest.TestCase):
+    def test_hosted_server_uses_a_required_masked_key(self) -> None:
+        """/* REQ-PLUGIN-023: the existing directory bundle declares its fixed hosted HTTPS MCP and a required sensitive API-key prompt, sends it only through X-Api-Key, and keeps local execution out of the hosted package. */"""
+        manifest = load(SKILL_BUNDLE / ".claude-plugin" / "plugin.json")
+        key = manifest["userConfig"]["api_key"]
+        self.assertIs(key["required"], True)
+        self.assertIs(key["sensitive"], True)
+        server = load(SKILL_BUNDLE / ".mcp.json")["mcpServers"]["wingbox"]
+        self.assertEqual(server, {"type": "http", "url": "https://wingbox.aileron-tech.com/mcp", "headers": {"X-Api-Key": "${user_config.api_key}"}})
+        self.assertNotIn("hooks", manifest)
+        self.assertNotIn("command", server)
+        self.assertFalse((SKILL_BUNDLE / ".codex-plugin").exists())
+        self.assertFalse((SKILL_BUNDLE / "codex.mcp.json").exists())
+
     """plugins/wingbox-skill: the skill alone, for the Claude plugin directory."""
 
     def test_the_bundle_holds_only_what_the_directory_takes(self) -> None:
-        """/* REQ-PLUGIN-018: plugins/wingbox-skill must be a plugin named wingbox at the version of the full plugin, with the same short description, and hold only what the Claude plugin directory takes from an organization it has not verified: no hooks and no mcpServers in the manifest, no hooks.json, no .mcp.json or other MCP configuration, no evals, no file that starts with `#!`, and no file that is not Markdown, text, JSON, YAML or an image (the LICENSE aside); the folder has a README of at least 40 words, an icon and the LICENSE, and neither marketplace file lists it. */"""
+        """/* REQ-PLUGIN-018: the existing directory bundle keeps the wingbox identity and release version, declares its hosted MCP, and contains no executable, hook or symlink; its README and icon remain present. */"""
         manifest = load(SKILL_BUNDLE / ".claude-plugin" / "plugin.json")
-        full = load(CLAUDE_MANIFEST)
         self.assertEqual(manifest["name"], "wingbox")
-        self.assertEqual(manifest["version"], full["version"])
         self.assertEqual(manifest["version"], PLUGIN_VERSION)
-        self.assertEqual(manifest["description"], full["description"])
-        for key in ("hooks", "mcpServers", "commands", "agents", "lspServers", "outputStyles"):
-            self.assertNotIn(key, manifest)
+        self.assertNotIn("hooks", manifest)
         self.assertNotIn("uvx", json.dumps(manifest))
-        files = sorted(p for p in SKILL_BUNDLE.rglob("*") if p.is_file())
-        names = [p.relative_to(SKILL_BUNDLE).as_posix() for p in files]
-        self.assertFalse([name for name in names if name.endswith(("hooks.json", "mcp.json")) or name.startswith("evals/")], names)
-        self.assertFalse([p for p in SKILL_BUNDLE.rglob("*") if p.is_symlink()])
-        for path, name in zip(files, names):
-            if name != "LICENSE":
-                self.assertIn(path.suffix.lower(), DIRECTORY_SUFFIXES, name)
-            self.assertFalse(path.read_bytes().startswith(b"#!"), name)
-        self.assertEqual([name for name in names if name.startswith(".claude-plugin/")], [".claude-plugin/plugin.json"])
+        for path in SKILL_BUNDLE.rglob("*"):
+            self.assertFalse(path.is_symlink(), path)
+            if path.is_file():
+                self.assertFalse(path.read_bytes().startswith(b"#!"), path)
+                if path.name != "LICENSE":
+                    self.assertIn(path.suffix.lower(), DIRECTORY_SUFFIXES, path)
         self.assertTrue((SKILL_BUNDLE / manifest["icon"]).is_file())
-        words = re.sub(r"```.*?```", "", (SKILL_BUNDLE / "README.md").read_text(encoding="utf-8"), flags=re.S).split()
-        self.assertGreaterEqual(len(words), 40)
-        for marketplace in (REPO / ".claude-plugin" / "marketplace.json", REPO / ".agents" / "plugins" / "marketplace.json"):
-            self.assertNotIn("wingbox-skill", marketplace.read_text(encoding="utf-8"), marketplace)
+        self.assertGreaterEqual(len((SKILL_BUNDLE / "README.md").read_text().split()), 40)
+        for marketplace in (REPO / ".claude-plugin/marketplace.json", REPO / ".agents/plugins/marketplace.json"):
+            self.assertNotIn("wingbox-skill", marketplace.read_text())
 
     def test_one_sync_keeps_both_folders_current(self) -> None:
-        """/* REQ-PLUGIN-019: the skill of plugins/wingbox-skill must be byte for byte SKILL.md and references/ of the repository and its LICENSE the repository's; after SKILL.md or the release changes, `tools/sync_plugin.py --check` must exit 1 and name the stale files of both plugin folders, and one run of `tools/sync_plugin.py` must bring both to the same version and skill. */"""
-        skill = SKILL_BUNDLE / "skills" / "wingbox"
-        copied = sorted(p.relative_to(skill).as_posix() for p in skill.rglob("*") if p.is_file())
-        self.assertEqual(copied, sorted(SKILL_SOURCES))
-        for name in SKILL_SOURCES:
-            self.assertEqual((skill / name).read_bytes(), (REPO / name).read_bytes(), name)
+        """/* REQ-PLUGIN-019: one sync preserves the full local skill and the separate hosted skill, repairs drift in both, and aligns both manifests with the released package version. */"""
+        self.assertEqual((SKILL_BUNDLE / "skills/wingbox/SKILL.md").read_bytes(), (REPO / "docs/store/hosted-SKILL.md").read_bytes())
         self.assertEqual((SKILL_BUNDLE / "LICENSE").read_bytes(), (REPO / "LICENSE").read_bytes())
         with tempfile.TemporaryDirectory() as tmp:
             copy = Path(tmp) / "repo"
             for name in ("SKILL.md", "LICENSE", "pyproject.toml"):
                 (copy / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO / name, copy / name)
-            for folder in ("references", "plugins", "tools"):
+            for folder in ("references", "plugins", "tools", "docs"):
                 shutil.copytree(REPO / folder, copy / folder)
-            (copy / "SKILL.md").write_text((REPO / "SKILL.md").read_text(encoding="utf-8") + "\nNew line.\n", encoding="utf-8")
-            script = str(copy / "tools" / "sync_plugin.py")
+            for name in ("SKILL.md", "docs/store/hosted-SKILL.md"):
+                path = copy / name
+                path.write_text(path.read_text() + "\nNew line.\n")
+            script = str(copy / "tools/sync_plugin.py")
             env = dict(os.environ, WINGBOX_RELEASE="9.8.7 " + "f" * 40)
             check = subprocess.run([sys.executable, script, "--check"], capture_output=True, text=True, env=env)
             self.assertEqual(check.returncode, 1)
-            for stale in ("plugins/wingbox/skills/wingbox/SKILL.md", "plugins/wingbox-skill/skills/wingbox/SKILL.md",
-                          "plugins/wingbox/.claude-plugin/plugin.json", "plugins/wingbox-skill/.claude-plugin/plugin.json"):
-                self.assertIn(stale, check.stdout)
+            for folder in ("wingbox", "wingbox-skill"):
+                self.assertIn(f"plugins/{folder}/skills/wingbox/SKILL.md", check.stdout)
             subprocess.run([sys.executable, script], check=True, capture_output=True, env=env)
             self.assertEqual(subprocess.run([sys.executable, script, "--check"], capture_output=True, env=env).returncode, 0)
+            self.assertEqual(load(copy / _sync.CODEX_HOSTED_PATH / Path(".codex-plugin/plugin.json"))["version"], load(REPO / _sync.CODEX_HOSTED_PATH / Path(".codex-plugin/plugin.json"))["version"])
             for folder in ("wingbox", "wingbox-skill"):
                 plugin = copy / "plugins" / folder
-                self.assertTrue((plugin / "skills" / "wingbox" / "SKILL.md").read_text(encoding="utf-8").endswith("New line.\n"), folder)
-                self.assertEqual(load(plugin / ".claude-plugin" / "plugin.json")["version"], "9.8.7", folder)
-            self.assertNotIn("f" * 40, (copy / "plugins" / "wingbox-skill" / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+                self.assertTrue((plugin / "skills/wingbox/SKILL.md").read_text().endswith("New line.\n"))
+                self.assertEqual(load(plugin / ".claude-plugin/plugin.json")["version"], "9.8.7")
 
-    def test_the_bundle_leaves_out_what_the_directory_refuses(self) -> None:
-        """/* REQ-PLUGIN-020: a file of references/ that the plugin directory refuses (a script, any file that starts with `#!`, a suffix outside Markdown, text, JSON, YAML and images) must be copied into the full plugin and left out of plugins/wingbox-skill by `tools/sync_plugin.py`, and `--check` must pass with it left out. */"""
-        with tempfile.TemporaryDirectory() as tmp:
-            copy = Path(tmp) / "repo"
-            for name in ("SKILL.md", "LICENSE", "pyproject.toml"):
-                (copy / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(REPO / name, copy / name)
-            for folder in ("references", "plugins", "tools"):
-                shutil.copytree(REPO / folder, copy / folder)
-            (copy / "references" / "helper.sh").write_text("echo hello\n", encoding="utf-8")
-            (copy / "references" / "runs.md").write_text("#!/bin/sh\necho hello\n", encoding="utf-8")
-            (copy / "references" / "notes.txt").write_text("plain notes\n", encoding="utf-8")
-            script = str(copy / "tools" / "sync_plugin.py")
-            env = dict(os.environ, WINGBOX_RELEASE=f"{PLUGIN_VERSION} {_sync.latest_release(REPO)[1]}")
-            subprocess.run([sys.executable, script], check=True, capture_output=True, env=env)
-            self.assertEqual(subprocess.run([sys.executable, script, "--check"], capture_output=True, env=env).returncode, 0)
-            full = copy / "plugins" / "wingbox" / "skills" / "wingbox" / "references"
-            alone = copy / "plugins" / "wingbox-skill" / "skills" / "wingbox" / "references"
-            for name in ("helper.sh", "runs.md", "notes.txt"):
-                self.assertTrue((full / name).is_file(), name)
-            self.assertTrue((alone / "notes.txt").is_file())
-            self.assertFalse((alone / "helper.sh").exists())
-            self.assertFalse((alone / "runs.md").exists())
+    def test_the_bundle_leaves_out_local_references(self) -> None:
+        """/* REQ-PLUGIN-020: hosted synchronization copies only its dedicated workflow; local CLI references and scripts remain exclusively in the full local package. */"""
+        skill = SKILL_BUNDLE / "skills/wingbox"
+        self.assertEqual([p.relative_to(skill).as_posix() for p in skill.rglob("*") if p.is_file()], ["SKILL.md"])
+        self.assertEqual((PLUGIN / "skills/wingbox/SKILL.md").read_bytes(), (REPO / "SKILL.md").read_bytes())
+        self.assertEqual((PLUGIN / "skills/wingbox/references/commands.md").exists(), (REPO / "references/commands.md").exists())
 
     def test_the_skill_says_what_to_do_without_the_program(self) -> None:
         """/* REQ-PLUGIN-021: SKILL.md must say what to do when the `wingbox` program is missing and the skill has no scripts (a skill installed from a plugin directory): tell the user, install it with `pipx install wingbox` or `uv tool install wingbox`, naming the package only (no index address, no git source), then build the graph with `wingbox build .`, which writes only `.wingbox/`, and leave `wingbox install` to the user. */"""
@@ -365,6 +350,17 @@ class SkillBundleTest(unittest.TestCase):
         self.assertIn("Leave `wingbox install` to the user", section)
         for refused in ("--index-url", "--extra-index-url", "git+", "curl ", "| sh"):
             self.assertNotIn(refused, section)
+
+
+    def test_directory_bundle_describes_only_its_declared_hosted_capabilities(self) -> None:
+        """/* REQ-PLUGIN-022: directory text uses the declared hosted MCP, describes account ZIP upload and its 13 tools without Git history, and never directs the client to register or launch an undeclared server; the full local plugin retains its declared MCP. */"""
+        text = (SKILL_BUNDLE / "skills/wingbox/SKILL.md").read_text()
+        markdown = "\n".join(path.read_text() for path in SKILL_BUNDLE.rglob("*.md"))
+        self.assertIsNone(re.search(r"claude\s+mcp\s+add|wingbox\s+mcp", markdown))
+        for phrase in ("13 hosted tools", "list_changes", "diff-functions", "upload_required", "platform.aileron-tech.com/console"):
+            self.assertIn(phrase, text)
+        self.assertIn("wingbox", load(CLAUDE_MANIFEST)["mcpServers"])
+        self.assertIn("claude mcp add wingbox -- wingbox mcp", (PLUGIN / "skills/wingbox/SKILL.md").read_text())
 
 
 class PurposeTest(unittest.TestCase):
@@ -417,6 +413,41 @@ class PurposeTest(unittest.TestCase):
 
 
 class OpenAIPackageTest(unittest.TestCase):
+    def test_hosted_package_declares_public_client_oauth_without_a_secret(self) -> None:
+        """/* REQ-PLUGIN-024: the hosted OpenAI archive uses the wingbox-hosted identity with display name Wingbox, declares remote public-client OAuth without embedded headers or secrets, and bundles distinct hosted, optional CLI and setup skills plus five positive and three negative review cases without requiring a local executor. */"""
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run([sys.executable, str(REPO / "tools/build_openai_plugin.py"), "--out", tmp], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            hosted_version = load(REPO / _sync.CODEX_HOSTED_PATH / Path(".codex-plugin/plugin.json"))["version"]
+            with zipfile.ZipFile(Path(tmp) / f"wingbox-openai-plugin-{hosted_version}-hosted.zip") as archive:
+                manifest = json.loads(archive.read(".codex-plugin/plugin.json"))
+                self.assertEqual(manifest["name"], "wingbox-hosted")
+                self.assertEqual(manifest["interface"]["displayName"], "Wingbox")
+                self.assertIs(manifest["requires_local_executor"], False)
+                self.assertEqual(manifest["mcpServers"], "./.mcp.json")
+                mcp = json.loads(archive.read(".mcp.json"))
+                self.assertNotIn("$schema", mcp)
+                server = mcp["mcpServers"]["wingbox"]
+                self.assertEqual(server["url"], "https://wingbox.aileron-tech.com/mcp")
+                self.assertEqual(server["extensions"]["com.openai"]["auth"], {"type": "oauth", "client": {"mode": "provided", "clientId": "aileron-openai-wingbox", "tokenEndpointAuthMethod": "none"}, "authorizationServerBase": "https://platform.aileron-tech.com", "authorizationUrl": "https://platform.aileron-tech.com/oauth2/auth", "tokenUrl": "https://platform.aileron-tech.com/oauth2/token", "resource": "https://wingbox.aileron-tech.com/mcp", "baseScopes": ["wingbox:mcp", "offline_access"]})
+                self.assertNotIn("headers", server)
+                self.assertNotIn("command", server)
+                self.assertEqual(manifest["extensions"]["com.openai"]["onboardingSkill"], "./skills/wingbox-setup/SKILL.md")
+                cases = manifest["extensions"]["com.openai"]["review"]["test_cases"]
+                self.assertEqual(len(cases["positive"]), 5)
+                self.assertEqual(len(cases["negative"]), 3)
+                for case in cases["positive"]:
+                    for key in ("description", "prompt", "tools_triggered", "expected_behavior"):
+                        self.assertIsInstance(case[key], str)
+                        self.assertTrue(case[key])
+                self.assertIn("module-level", cases["positive"][3]["expected_behavior"])
+                self.assertIn(b"wingbox build", archive.read("skills/wingbox-cli/SKILL.md"))
+                self.assertIn(b"local", archive.read("skills/wingbox-setup/SKILL.md"))
+                self.assertIn(b"13 hosted tools", archive.read("skills/wingbox/SKILL.md"))
+                self.assertIn(b"OAuth", archive.read("skills/wingbox/SKILL.md"))
+                self.assertNotIn(b"client collects the required API key", archive.read("skills/wingbox/SKILL.md"))
+                self.assertFalse(any(name.startswith((".claude-plugin/", "hooks/", "scripts/")) for name in archive.namelist()))
+
     def test_zip_packages(self) -> None:
         """/* REQ-PLUGIN-013: `tools/build_openai_plugin.py --out DIR` must write the skills-only ZIP wingbox-openai-plugin-<version>.zip (Codex manifest with requires_local_executor and no MCP, skill, icon, the package README of docs/store, LICENSE; no .mcp.json, hooks, .claude-plugin, scripts or bin) and wingbox-openai-plugin-<version>-local-mcp.zip that also holds .mcp.json and declares it. */"""
         with tempfile.TemporaryDirectory() as tmp:

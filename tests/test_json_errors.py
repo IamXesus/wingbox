@@ -145,7 +145,7 @@ class CodeModeRecipesTest(unittest.TestCase):
         return document
 
     def test_every_call_of_the_recipes_answers_with_the_keys_the_recipes_read(self) -> None:
-        """/* REQ-INSTALL-046: references/code-mode.md, the text for Claude Code's Code Mode, gives for each question an instruction first (what one call returns and that the value of the block is the answer) and a short example whose last expression is that value (no example ends with an assignment); for `impact` it states the three facts of the answer: each dependent once and never the file itself, the list not cut, read from every source file of the graph with test files included. Every command the text calls (`impact` for several files, `usages`, `quick`, `diff_functions`, `boundaries`) answers on a real project with the keys the text reads, the item a `diff-fn` fact names is accepted by `usages`, and the test files of the change come out of the text's own pattern. The skill and the always-on block point to the file and say the same in one line, and the plugin copies are the same text. */"""
+        """/* REQ-INSTALL-046: references/code-mode.md, the text for Claude Code's Code Mode, gives for each question an instruction first (what one call returns and that the value of the block is the answer) and a short example whose last expression is that value (no example ends with an assignment); for `impact` it states the three facts of the answer: each dependent once and never the file itself, the list not cut, read from every source file of the graph with test files included. Every command the text calls (`impact` for several files, `usages`, `quick`, `diff_functions`, `boundaries`) answers on a real project with the keys the text reads, the item a `diff-fn` fact names is accepted by `usages`, and the test files of the change come out of the text's own pattern. The skill and the always-on block point to the file and say the same in one line, and the full local plugin copy is the same text; the hosted directory bundle uses its separate MCP workflow rather than local CLI recipes. */"""
         text = RECIPES.read_text(encoding="utf-8")
         import re
         self.assertIn("Make the call in one block of code and let the value of that block be the answer", text)
@@ -187,8 +187,11 @@ class CodeModeRecipesTest(unittest.TestCase):
         self.assertIn("references/code-mode.md", block)
         self.assertIn("Make the call in one block and let its value be the map from each file to its rows' files.", block)
         self.assertIn("listed once, the list not cut, test files included", block)
-        for copy in ("plugins/wingbox/skills/wingbox/references/code-mode.md", "plugins/wingbox-skill/skills/wingbox/references/code-mode.md"):
-            self.assertEqual(text, (REPO / copy).read_text(encoding="utf-8"), copy)
+        local = REPO / "plugins/wingbox/skills/wingbox/references/code-mode.md"
+        self.assertEqual(text, local.read_text(encoding="utf-8"))
+        hosted = REPO / "plugins/wingbox-skill/skills/wingbox"
+        self.assertFalse((hosted / "references/code-mode.md").exists())
+        self.assertIn("Use the declared Wingbox MCP tools", (hosted / "SKILL.md").read_text(encoding="utf-8"))
 
     def test_the_rows_of_an_impact_answer_hold_each_dependent_once_and_never_the_file(self) -> None:
         """/* REQ-CLI-047: in the JSON answer of `impact`, for every source file of a project, `rows` names each dependent file once, never the file asked about, and `total` is the number of rows: what the code for Code Mode says of the answer. */"""

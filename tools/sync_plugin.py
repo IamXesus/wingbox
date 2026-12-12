@@ -10,9 +10,10 @@ The plugin follows the latest release: the version and commit of the newest `vX.
 (the Claude plugin directory accepts a git source pinned to a full commit, not a PyPI version).
 Set WINGBOX_RELEASE="<version> <commit>" to override, as the tests do.
 
-plugins/wingbox-skill is the same skill alone, for the Claude plugin directory, which takes hooks, a local
-MCP server and scripts only from organizations it has verified: one manifest at the same version, the skill,
-LICENSE, and nothing that is not Markdown, text, JSON, YAML or an image. One run keeps both folders current.
+plugins/wingbox-skill keeps the existing directory identity and declares the hosted HTTPS MCP.
+Its separate account-snapshot skill comes from docs/store/hosted-SKILL.md; it does not install or launch
+the local program. One run keeps both folders at the released package version. The separate hosted OpenAI
+metadata is versioned independently so a connection change does not require a CLI release.
 
     python3 tools/sync_plugin.py           rewrite what is stale
     python3 tools/sync_plugin.py --check   list what is stale, exit 1 if anything is
@@ -33,12 +34,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN_PATH = Path("plugins") / "wingbox"
 SKILL_PLUGIN_PATH = Path("plugins") / "wingbox-skill"
+CODEX_HOSTED_PATH = Path("plugins") / "wingbox-hosted"
 MANIFESTS = (Path(".claude-plugin") / "plugin.json", Path(".codex-plugin") / "plugin.json")
 # Files that hold the pinned uvx source but no version: the MCP server of the Codex plugin.
 PINNED = (Path("codex.mcp.json"),)
 SKILL_DIR = Path("skills") / "wingbox"
-# What the Claude plugin directory takes from an organization it has not verified.
-DIRECTORY_SUFFIXES = (".md", ".txt", ".json", ".yaml", ".yml", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico")
 
 
 @dataclass(frozen=True)
@@ -48,12 +48,13 @@ class Bundle:
     path: Path  # relative to the repository
     manifests: tuple[Path, ...]
     pinned: tuple[Path, ...]
-    directory_rules: bool  # skill files outside DIRECTORY_SUFFIXES, or starting with #!, are left out
+    directory_rules: bool  # use the separate hosted workflow, with no local CLI references
 
 
 FULL = Bundle(PLUGIN_PATH, MANIFESTS, PINNED, False)
 SKILL_ONLY = Bundle(SKILL_PLUGIN_PATH, MANIFESTS[:1], (), True)
-BUNDLES = (FULL, SKILL_ONLY)
+HOSTED_CODEX = Bundle(CODEX_HOSTED_PATH, MANIFESTS[1:], PINNED, False)
+BUNDLES = (FULL, SKILL_ONLY, HOSTED_CODEX)
 _PIN = re.compile(r"git\+https://github\.com/aileron-tech/wingbox@[0-9a-f]{40}")
 SOURCE = "git+https://github.com/aileron-tech/wingbox@{commit}"
 
@@ -115,21 +116,21 @@ def with_release(manifest_text: str, version: str, commit: str) -> bytes:
     return (json.dumps(manifest, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
 
 
-def directory_takes(path: Path, content: bytes) -> bool:
-    """Whether the plugin directory takes this file from an organization it has not verified."""
-    return path.suffix.lower() in DIRECTORY_SUFFIXES and not content.startswith(b"#!")
-
-
 def wanted_files(repo: Path, bundle: Bundle = FULL) -> list[Wanted]:
     """Every file the sync owns in the bundle, with the content it must have."""
     plugin = repo / bundle.path
     version, commit = latest_release(repo)
-    files = [Wanted(SKILL_DIR / source, (repo / source).read_bytes()) for source in skill_sources(repo)]
-    if bundle.directory_rules:
-        files = [item for item in files if directory_takes(item.path, item.content)]
+    if bundle.path == CODEX_HOSTED_PATH:
+        files = []  # OpenAI metadata stays outside the submitted Claude directory.
+    elif bundle.directory_rules:
+        files = [Wanted(SKILL_DIR / "SKILL.md", (repo / "docs/store/hosted-SKILL.md").read_bytes())]
+    else:
+        files = [Wanted(SKILL_DIR / source, (repo / source).read_bytes()) for source in skill_sources(repo)]
     files.append(Wanted(Path("LICENSE"), (repo / "LICENSE").read_bytes()))
     for manifest in bundle.manifests:
-        files.append(Wanted(manifest, with_release((plugin / manifest).read_text(encoding="utf-8"), version, commit)))
+        text = (plugin / manifest).read_text(encoding="utf-8")
+        bundle_version = json.loads(text)["version"] if bundle.path == CODEX_HOSTED_PATH else version
+        files.append(Wanted(manifest, with_release(text, bundle_version, commit)))
     for pinned in bundle.pinned:
         text = _PIN.sub(SOURCE.format(commit=commit), (plugin / pinned).read_text(encoding="utf-8"))
         files.append(Wanted(pinned, text.encode("utf-8")))

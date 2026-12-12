@@ -1,5 +1,110 @@
 # Completion Log
 
+## 2026-11-25 - Fixes after a review of 0.19.1; version 0.19.2 prepared
+
+A review of the whole of 0.19.1 (eight readers by area, every top finding reproduced on a fixture
+before it was accepted) found four kinds of defect: answers that say "nothing depends on this"
+where something does, a boundary gate that passes on code it never judged, writes and programs a
+repository can cause, and one file that stops a build. They were fixed in nine packages with
+separate files, each defect with a test that failed first, then merged.
+
+### What changed and why
+
+- Git: every call on a repository goes through `scripts/git_safe.py`, which switches off the
+  programs its configuration can name; a ref that starts with `-` is refused. A ref such as
+  `--output=<file>` made `diff_functions` and the MCP tools `list_changes` and `query_graph` empty
+  that file while answering without an error.
+- `impact --diff` and `diff_functions` read the patch exactly and name removed lines, removed and
+  renamed files; they answered "empty" for those, which an agent reads as "safe".
+- Query commands: a path that names a file is that file or an error; `deps` and `rdeps` list
+  every module within the depth; `analyze`, `deps`, `rdeps`, `module`, `boundary` take a file path
+  and exit 1 for a name outside the graph, as the README said; `grep_functions` searches whole
+  bodies and methods.
+- The gate: `:checked` counts the files a rule places, files in no layer are counted apart, and
+  `--strict` is incomplete for a stale graph, changed rule files and a language without a parser.
+  A file name no longer exempts a file that a layer imports.
+- The config: a file that cannot be read is an error, never replaced by detection; every writer
+  checks its text with the check of the file before it replaces the file.
+- Builder: the content of the resolution configs is part of the cache keys (a changed
+  `tsconfig.json` was undone by the next partial update); a file the parser fails on is recorded
+  and left out; control characters are escaped in every line written.
+- Readers: Python source roots, imports inside functions, members behind a class name; Go files
+  of one package; C# partial classes and namespaces; Java static members; PHP functions,
+  `require`, Blade classes and route strings; Rust crates by the importer's manifest. The walks
+  keep their own work list, so the depth of a tree no longer decides whether a build ends.
+- Writes: nothing is written through a symbolic link at `.wingbox` or below it; install and
+  uninstall report a file they cannot read.
+- MCP and HTTP: `build_graph` refuses where there is no repository, the listener bounds
+  connections, waiting calls and the time of a request, `--allow-origin` answers the preflight.
+- Workflows: the map request removes a committed `.wingbox/`, fails when the build fails and
+  gives its token only to the steps that comment.
+
+Found at the merge, where two packages met: a `.wingbox/config.yaml` that is a link out of the
+project was refused in two different messages depending on which check met it first (nothing was
+written in either case). The reader now names it in the words of the writers. A layer folder of
+the config that the part does not have (`domain: [modles]`) is named in a build warning: the gate
+still passes for it by design, with `:no-layer N`, because the rules say nothing about files no
+rule places. The warning of the TypeScript reader said "syntax error" for valid code the pinned
+grammar cannot read (a tagged template with type arguments, `export type * from`): it now says
+that the parser could not read all of the file.
+
+### Verified
+
+- Tests: `python -m unittest discover -s tests`, 1,169 tests, on Python 3.12 (2 skipped) and on
+  3.11 (4 skipped: two need 3.12 syntax, one is for Windows, one tests a state the build no longer
+  reaches). Not run on Windows.
+- The 306 test ids of the packages were renumbered to the next free numbers of their areas; the
+  diff holds no other change than the ids (309 lines removed and added, equal once ids are
+  masked). 13 tests that shared an id with another test have their own.
+- Existing tests whose expectation changed, each one pinning what the review called wrong:
+  REQ-BCOV-019 (plain `boundaries` said ok and counted files in no part), REQ-CS-050 (`:checked`
+  counted files in no layer), REQ-DOC-005 (the index accepted one id on two tests). The guard
+  tests of REQ-SEC-001 and REQ-REL-001 were rewritten to read syntax; both still reject every
+  case the old versions rejected (checked by calling them on those cases).
+- The released pull request check (action 1.6.4) reads the new gate lines: 8 lines of real output
+  of this build went through its parser, none unread. Not run end to end.
+- Benchmarks without a model, this build against 0018247, same machine, one worker:
+
+  | Benchmark | 0018247 | This build |
+  |---|---|---|
+  | architecture | 31 of 33 | the same, result files unchanged |
+  | impact, edges on 7 corpora | FastAPI 1,802 pairs, 0 wrong, 0 missing | identical files |
+  | impact, 100 questions | 100 exact | 100 rows identical |
+  | collisions | 51 edges, 0 wrong, 0 missing | the same |
+  | graphify, tests B and C | scores as committed | score files identical; 4 more `refs` in FastAPI |
+  | ToCS | | result files identical |
+  | C and C++ (libuv, leveldb, fmt) | | result files identical |
+  | PHP (bookstack, livewire, monica) | 6,050 edges, 0 wrong, 0 missing; 60 of 60 | 6,386 edges, 0 missing; see below |
+
+  impact, graphify, ToCS and C++ ran before the last two changes of this entry (two messages on
+  standard error); PHP ran after them. The agent parts of the benchmarks were not run.
+- `benchmarks/impact/run.sh` with its default (Wingbox 0.10.0 from PyPI) reproduces the 105
+  committed result files.
+
+### The PHP benchmark no longer reproduces: open
+
+This build has 336 more PHP edges than 0018247 and none fewer: 208 files that call a function of
+a helper file, 85 Blade views that name a class by its full name, 39 route files that name a
+controller as `'Controller@method'`, 4 `require` of a file. Each was checked in the text of its
+source file, the function calls also against PHP's rule for an unqualified call in a namespace.
+The reference of `benchmarks/php` counts imports and class references in PHP code only, so its
+script reports these 336 as wrong and 50 of the 60 answers as exact. The maintainer decided to
+ship the edges in 0.19.2. Open: extend `benchmarks/php/tools/php_reference.php` to these four
+kinds and show the new numbers to the maintainer before they replace the published ones. Nothing
+under `benchmarks/php/` is changed here.
+
+### Not done
+
+- A line per method in the graph (`find_function` and `usages` give a Python or TypeScript method
+  the line of its class).
+- Calls edges without `--lsp` (`find_callers` and `find_calls` now say on standard error that
+  `wingbox usages` lists the call sites).
+- The first-screen figures of the README are unchanged; recomputed from the result files, "2-4x
+  cheaper" is a mean of five questions and the three "up to" figures are each the best single
+  question (means: 1.46x tokens, 69 USD per 1,000 questions, 1.32x time).
+- The pull request check does not know `:no-layer`, so a layer folder that matches nothing is not
+  shown in its comment.
+
 ## 2026-11-24 - Global Git ignore in the install checklist
 
 - The terminal checklist exposes the opt-in Git ignore rule under Git. It
@@ -2536,3 +2641,230 @@ The call for ten files is the ten answers plus the graph fact (56 or 57 characte
 
 ### Motivation
 - The maintainer asked to study OntoIndex and add it next to Graphify and CodeGraph, ideas only (AGPL), then "finish everything".
+
+
+## 2026-12-03: Preserve symlink names in Git ignore queries
+
+Reproduced git check-ignore failing for external file and directory symlinks,
+which disabled ignore filtering for the whole graph. Resolve parent directories
+but preserve the final link name; omit a directory suffix for symlinks.
+Regression failed for both link kinds before the fix; six exclusion tests passed
+afterward. Wingbox impact was queried against the local baseline before edits;
+the remote 0.19.2 changes were inspected before rebasing this fix. The affected
+paths include full builds and incremental updates, covered by the exclusion and
+refresh suites. Further validation is recorded with the pull request.
+
+Validation: the full suite ran 1,173 tests with two skips. One update/skill-copy
+assertion was invalidated because SKILL.md was edited after test discovery had
+cached its bytes; the diff was exactly the new symlink documentation. With the
+documents stable, all 42 update, plugin, English-only and README checks passed.
+The original failure log is retained; no assertion or source code was changed
+to obtain that result.
+
+CI passed the full suite on macOS and Linux. Windows exposed a test expectation
+that retained path case even though the loader returns normcase paths. The ignored
+file was present in the failure output. Normalize the expected path using the
+existing loader contract; retain both symlink cases and the ignored-file assertion.
+
+## 2026-12-03 - Keep the Claude directory skill within its declared capabilities
+
+The directory submission declared a CLI-only plugin but its copied skill and
+README still directed users to register or install a local MCP server. The
+bundle generator now omits only the MCP setup command row from the directory
+skill. The full plugin keeps its declared server and setup instructions. The
+README explains the two packages without directing the directory user to add an
+undeclared server; graph builds, impact, usages and search remain available.
+
+REQ-PLUGIN-022 first failed on the undeclared startup instruction, then passed
+with all 19 plugin tests. The full pinned-dependency suite passed: 1,174 tests,
+four skipped, in 568.787 seconds. The independent native Claude directory
+validation passed in strict mode with no errors, warnings or findings. The
+hosted submission still requires revalidation after the fix reaches main.
+
+Wingbox impact ran before edits. The sync generator reaches test_plugins and
+build_openai_plugin; the plugin suite covers both generated bundles and the
+OpenAI package. The graph showed directory_content flowing through wanted_files
+to the subprocess sync tests. Markdown and manifests are not graph source, so
+their declared capabilities and copied contents were inspected directly. The
+requirements register and both plugin copies were regenerated and checked.
+
+## 2026-12-03 - Prepare the existing directory plugin for hosted Wingbox
+
+The existing `wingbox` directory identity and `plugins/wingbox-skill` path now
+declare the fixed hosted HTTPS MCP with a required sensitive API-key prompt.
+The hosted skill describes account ZIP upload, its 13 tools, explicit absence
+of Git history, and source processing on the hosted service. The full local
+plugin, hooks and CLI remain separate. This supersedes the earlier CLI-only
+directory profile; no duplicate directory entry is needed.
+
+The sync owns separate local and hosted skill sources. Requirement checks now
+verify the declared remote capability, masked header and preserved local bundle.
+Wingbox impact was queried on the identical base tree before edits: sync affects
+its plugin tests and the OpenAI archive builder; the builder affects plugin tests.
+Text manifests and documentation are not graph entities and were inspected directly.
+The new header regression failed first because `userConfig` was absent. The
+20 plugin tests and native Claude directory strict validation then passed with
+zero findings or warnings. The hosted runtime was separately exercised in the
+Linux deployment image with two account snapshots; paid checkout is not claimed.
+
+The additional `-hosted.zip` OpenAI archive uses the `wingbox-hosted` package
+identity and display name Wingbox because OpenAI refuses a local-to-HTTP MCP
+transport change in an existing entry. The Claude identity stays `wingbox`. It uses the documented `extensions.com.openai.auth` custom-header
+API-key declaration. Existing local archive variants stay available. No key is
+embedded. OpenAI's portal presently lacks API-key setup; publication requires
+provider assistance, not a false unauthenticated declaration.
+
+The required full suite ran 1,176 tests: one obsolete CLI-copy assertion in
+`test_json_errors` errored because the hosted bundle intentionally no longer
+carries local code-mode recipes; two tests were skipped. The assertion now
+verifies the intact full local copy and the separate hosted workflow, retaining
+all real recipe behavior checks. All 30 affected recipe, package, English and
+README tests passed afterward. The original failure remains recorded as a
+boundary migration, rather than being represented as a clean initial run.
+
+Actual cloud validation of the related hosted package established two additional
+submission boundaries: Claude's unverified-organization directory rejects the
+OpenAI metadata sidecars in its submitted tree, and OpenAI rejects `$schema` in
+the MCP JSON. OpenAI metadata now lives outside the Claude directory in
+`plugins/wingbox-hosted`; the archive builder combines it with the shared hosted
+workflow. Both profiles have dedicated assertions, and the MCP JSON omits
+`$schema`. Native validation alone is not treated as cloud acceptance.
+
+## 2026-12-03 - Prepare hosted OpenAI OAuth metadata
+
+The separate wingbox-hosted OpenAI package advances to metadata version
+0.19.3 and declares the public PKCE client aileron-openai-wingbox, the shared
+platform issuer, its exact Wingbox resource and wingbox:mcp plus offline_access.
+This prepares the portal to expose its callback URL for provider registration;
+it does not assert a completed OAuth login. The Claude directory and full
+local bundle hashes are unchanged. The local CLI remains 0.19.2.
+
+Hosted OpenAI metadata now retains its own version during synchronization; its
+ZIP filename follows that version. A separate packaged skill explains OAuth
+while retaining the current account-key upload form. The full local skill and
+Claude hosted skill are unchanged. The package regression first failed against
+the previous API-key declaration, then all 21 plugin tests passed, including
+real archive generation and synchronization of an isolated fixture.
+
+Wingbox impact on the existing graph named test_plugins and the archive builder
+as dependents of sync_plugin; both are exercised by the package suite. The
+graph predates this metadata revision, so current source and real archive tests
+confirm the boundary. Manifests and documentation are not graph source nodes.
+No new CLI commands were introduced; root SKILL.md and its local copies need
+no command-table change. Release and deployment acceptance remain separate.
+
+The required full suite completed: 1,176 tests in 721.841 seconds, PASS with
+two skipped. Independent review of the exact OAuth ZIP confirmed its six
+entries, correct OAuth contract, no credentials or private paths, resolved
+icon/skill references and unchanged local/Claude bundle bytes.
+
+## 2026-12-03 - Clarify marketplace CLI and hosted workflows
+
+OpenAI metadata version 0.19.4 bundles setup, local CLI and hosted MCP skills.
+The selected working tree or account snapshot determines the route, with one
+clarification when context is missing. No source is uploaded implicitly. The
+package keeps its existing identity, MCP name and OAuth client/resource. All
+54 tracked files of the full local and submitted Claude bundles are unchanged.
+The CLI executable remains a separate installation and is optional for hosted
+use. No local MCP server or lifecycle hook was added to the hosted archive.
+
+The manifest imports five positive and three negative review cases through the
+official extensions.com.openai.review fields. Caller expectations preserve the
+observed module-level fallback, and source-search expectations do not invent a
+function around a module-level constant. The recording is explicitly a real
+API-key playground demonstration; it is not presented as an assistant-prompt
+or OAuth-login recording. Credentials remain outside the package.
+
+Wingbox impact preceded all edits: tools/build_openai_plugin.py reaches
+tests/test_plugins.py through the inferred process-launch edge; that suite
+runs the builder and inspects real ZIP contents. The changed build_hosted
+function is called by the builder main entry point. Tests have no graph-recorded
+dependents. Metadata and skills are non-source/new files outside the graph.
+Commands: wingbox quick build_openai_plugin; wingbox analyze tests/test_plugins;
+wingbox impact tools/build_openai_plugin.py tests/test_plugins.py 2 --json;
+wingbox diff_functions HEAD; wingbox usages tools/build_openai_plugin.py::build_hosted.
+The regression first failed against the previous archive, then all 21 focused
+package tests passed. Independent artifact review passed for skill routing,
+review-case shape, identity/auth preservation, paths and privacy. No new CLI
+command was introduced, so the root SKILL.md command table is unchanged.
+
+The required full suite passed: 1,176 tests in 685.660 seconds, with two
+skipped. The installed Wingbox 0.19.1 CLI also completed the packaged local
+workflow on an invented three-file Python project: a single-threaded build,
+quick lookup, impact, usages and source. Impact returned checkout.py and
+test_pricing.py; usages returned their imports and calls; source returned
+the exact calculate_total definition. The source and account data of real
+users were not used. The already reviewed hosted ZIP remained byte-identical.
+
+## 2026-12-03 - Add bounded hosted marketplace acceptance
+
+A separate test runner binds the exact hosted ZIP SHA-256, three packaged
+skills and thirteen declared tools to explicit cases. Missing mappings or
+prerequisites fail; the default run is offline. The installed CLI builds a
+new invented pricing project, verifies impact and source, then checks a real
+function edit against a temporary Git commit. The hosted runner verifies the
+reviewer's synthetic three-file snapshot before one authorized build_graph.
+No code is uploaded automatically and no product implementation was copied.
+
+The first live run of package 0.19.4 passed 35 checks in 23.007 seconds. Its ZIP
+SHA-256 was c29185218b9e4fb86abf1434433881bcd0c936d230290cecaacae5d0ff890c33.
+All thirteen tools ran with schema and expected-fact assertions. Both legacy
+initialize and actual 2026-07-28 server/discover passed; fallback was not needed.
+The report preserves the module-level call fallback and the boundaries-not-
+checked result of the small fixture. Git history, source escape, malformed
+queries, invalid arguments and unauthorized calls were rejected, followed by
+a successful recovery query. Rejecting an account argument is not represented
+as a two-tenant isolation test, and protocol success is not model behavior.
+
+Nine offline tests passed with exact expected error codes, including endless
+SSE, cancellation, oversized responses, process-group teardown and a genuinely
+full stdout pipe. Total request/run deadlines and post-kill drain prevent
+indefinite waits. These lifecycle checks use controlled local transports;
+they do not claim remote worker teardown. LLM evidence is a separate hashed
+agent report. Receipts and credentials remain outside the repository. No
+metadata, plugin identity, OAuth client or package bytes changed.
+
+Wingbox impact preceded edits; new files had no graph nodes until refresh.
+The graph shows the I/O adapter reaching the live runner and offline tests;
+usages names their references, and the execution receipts prove the calls ran. The entrypoint
+and test file have no graph-recorded dependents. Commands: wingbox impact;
+wingbox analyze tests/e2e/test_marketplace; wingbox usages
+ tests/e2e/core.py::post_rpc and ::run_process. Strict mypy and Ruff passed.
+The reused test adapter and lifecycle tests retain their MPL-2.0 provenance
+and license under tests/e2e; the project's overall license is unchanged.
+
+The mandatory full repository suite passed: 1176 tests in 426.821 seconds,
+with two explicit skips. It ran with WINGBOX_JOBS=1 and the combined pinned
+requirements via uv run --no-project --with-requirements, then
+python -m unittest discover -s tests. The standalone nine-test E2E driver
+suite was verified separately. No product or package changes were needed.
+
+## 2026-12-04 - Include indexed variables in module analysis
+
+`analyze`, `quick` and MCP `describe_module` omitted Python module-level
+variables that `find_definitions` already returned. Module analysis now combines
+its regular entities with matching variable facts from the existing lazy sidecar
+reader. Source lines, ordering and entity counts use the same output path.
+The existing sidecar digest check still rejects stale facts.
+
+Three new regression tests failed before the change and passed afterward:
+target-module filtering through analyze/quick, stale-sidecar rejection, and an
+actual MCP build/find/describe sequence. JSON, human and S-expression CLI output
+also returned the fixture constant. Independent source review found no blocking
+issue. A bounded Linux hosted ZIP/build/find/describe probe reproduced the
+omission on the previous wheel and passed on the candidate wheel.
+
+The mandatory full suite passed: 1179 tests in 585.047 seconds, with two skips,
+using Python 3.12, WINGBOX_JOBS=1 and the combined pinned requirements. Existing
+benchmark ResourceWarnings and missing-sidecar warnings in synthetic graphs
+remain visible in the receipt; they were not suppressed. No published version,
+tool name, parameter schema or parser changed.
+
+Wingbox impact preceded the query edit and the new test file. The query's direct
+dependents were tests/output_trees.py and the Dart semantics, impact evidence,
+impact speed, layer guesses, PHP, Python loading, review fixes, review WP1/WP2/WP3,
+validation fixes and validation mark test modules; the full suite covers them.
+The new test had no graph node before creation. Graph review confirms it imports
+the real query and MCP helpers; the subprocess receipt proves the MCP path ran.
+README, skill, changelog and generated requirement/plugin documents are not
+source graph nodes. The requirement index and plugin copy were regenerated.

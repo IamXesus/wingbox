@@ -66,6 +66,30 @@ def _write_project_configuration(root: Path, project_name: str) -> Path:
 
 
 class IssueSevenExclusionTests(unittest.TestCase):
+    def test_external_symlinks_do_not_disable_repository_ignore_rules(self) -> None:
+        """/* REQ-CS-233: External file and directory symlinks do not disable ignore rules for the entire graph. */"""
+        for directory_link in (False, True):
+            with self.subTest(directory_link=directory_link), tempfile.TemporaryDirectory() as temp_dir:
+                base = Path(temp_dir)
+                root = base / "project"
+                root.mkdir()
+                subprocess.run(("git", "init", "-q"), cwd=root, check=True)
+                (root / ".gitignore").write_text("snapshots/\n", encoding="utf-8")
+                snapshot = root / "snapshots" / "old.py"
+                snapshot.parent.mkdir()
+                snapshot.write_text("OLD = True\n", encoding="utf-8")
+                outside = base / "external"
+                if directory_link:
+                    outside.mkdir()
+                else:
+                    outside.write_text("external tool\n", encoding="utf-8")
+                (root / "tool-link").symlink_to(outside, target_is_directory=directory_link)
+
+                result = load_git_ignored_paths(str(root), frozenset(build_code_graph.SKIP_DIRS))
+
+                self.assertIsInstance(result, GitIgnoreLoaded)
+                self.assertIn(os.path.normcase(os.path.realpath(snapshot)), result.paths)
+
     def test_cli_accepts_repeated_basenames_and_rejects_paths(self) -> None:
         """/* REQ-CS-034: Exclusion inputs are repeatable portable basenames. */"""
         with tempfile.TemporaryDirectory() as temp_dir:

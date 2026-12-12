@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "wingbox": {
+      "type": "streamable-http",
+      "url": "https://wingbox.aileron-tech.com/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "client": {
+              "mode": "provided",
+              "clientId": "aileron-openai-wingbox",
+              "tokenEndpointAuthMethod": "none"
+            },
+            "authorizationServerBase": "https://platform.aileron-tech.com",
+            "authorizationUrl": "https://platform.aileron-tech.com/oauth2/auth",
+            "tokenUrl": "https://platform.aileron-tech.com/oauth2/token",
+            "resource": "https://wingbox.aileron-tech.com/mcp",
+            "baseScopes": [
+              "wingbox:mcp",
+              "offline_access"
+            ]
+          }
+        }
+      }
+    }
+  }
+}
