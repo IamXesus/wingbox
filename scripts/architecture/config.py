@@ -738,7 +738,12 @@ def plan_from_config(
 
 
 def _quote(value: str) -> str:
-    plain = value and all(c.isalnum() or c in "-_./@+" for c in value) and value not in ("yes", "no", "true", "false", "null")
+    plain = (
+        bool(value)
+        and (value[0].isalnum() or value[0] in "_/")
+        and all(c.isalnum() or c in "-_./@+" for c in value)
+        and value not in ("yes", "no", "true", "false", "null")
+    )
     return value if plain else '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
