@@ -11,6 +11,7 @@ class EntityPayloadRequired(TypedDict):
 
 
 class EntityPayload(EntityPayloadRequired, total=False):
+    end_line: int
     methods: list[str]
     decorators: list[str]
     bases: list[str]
@@ -210,6 +211,7 @@ class FileResult:
     generation: list[dict] = field(default_factory=list)
     # Scripts the file launches as a process, by a literal path: {"path": as written, "line": N}.
     launches: list[dict] = field(default_factory=list)
+    csharp_scope: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

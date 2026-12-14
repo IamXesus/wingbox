@@ -1,5 +1,13 @@
 # Completion Log
 
+## 2026-12-14 - C# navigation and impact (#225)
+
+Index typed calls, nested declarations, project imports and extension providers
+so that local queries can follow interface consumers without a language server.
+Resolve fixed overload queries on demand to keep the common index small.
+Reuse unchanged scopes for body edits; fall back to the builder for broad changes.
+Keep contract folders out of presentation and deduplicate boundary reports.
+
 ## 2026-11-25 - Fixes after a review of 0.19.1; version 0.19.2 prepared
 
 A review of the whole of 0.19.1 (eight readers by area, every top finding reproduced on a fixture

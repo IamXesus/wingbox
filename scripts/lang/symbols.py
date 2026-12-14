@@ -17,7 +17,7 @@ from .interface import FileResult, UsePayload
 # Languages whose parsers give bindings and use sites, and how a child module is
 # written; None: a member of a module is never a module of its own (TypeScript).
 _SEPARATORS: dict[str, Optional[str]] = {
-    "python": ".", "rust": "::", "typescript": None, "tsx": None, "javascript": None,
+    "csharp": None, "python": ".", "rust": "::", "typescript": None, "tsx": None, "javascript": None,
     # C and C++: an include is a glob import of the included file; a namespace is not a module.
     "cpp": None, "c": None,
 }
@@ -458,6 +458,10 @@ class SymbolIndex:
         bound = self._binding_target(module, name, 0, frozenset({(module, name)}), in_scope=True)
         if bound is not None:
             return bound
+        if result.language == "csharp":
+            target = self.module_id(ModuleRef(name, result.path, result.language))
+            if target is not None:
+                return self.export(target, name.rpartition(".")[2])
         if result.language == "rust" and name in ("crate", "self", "super"):
             return ModuleRef(name, result.path, "rust")
         glob = self._from_globs(module, name, 0, frozenset({(module, name)}), in_scope=True)

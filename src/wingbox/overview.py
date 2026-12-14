@@ -201,14 +201,17 @@ def build_overview(graph: Any, search: Any, project: str, advice: Any = None) ->
     # A rule break counts only when both layers come from rules (folders, file type, declared layers). A layer
     # guessed from the role of a file is too weak a ground to call a dependency a violation.
     # An import of types only is erased at build time: listed apart, never a violation.
-    infos = tuple(dict.fromkeys(
+    unique_breaks = {}
+    for item in rule_breaks:
+        unique_breaks.setdefault((item.source, item.target, item.rule), item)
+    infos = tuple(
         ViolationInfo(
             source=item.source, target=item.target, source_layer=item.source_layer,
             target_layer=item.target_layer, kind=item.kind, reason=item.reason,
             part=item.part, style=item.style, rule=item.rule, known=item.known, severity=item.severity,
         )
-        for item in rule_breaks
-    ))
+        for item in unique_breaks.values()
+    )
     type_only_pairs = {
         (item.source, item.target) for item in infos if search.is_type_only_import(graph, item.source, item.target)
     }

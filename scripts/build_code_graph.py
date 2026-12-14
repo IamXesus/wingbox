@@ -306,7 +306,7 @@ def prepare_wingbox_directory(root: str) -> None:
 # 3: Python results carry module_loads and registry_calls.
 # 6: validation is read from the syntax tree and stored with its evidence.
 # 7: results carry the lines of their import statements (import_lines, line of a name) and text_hash.
-CACHE_SCHEMA_VERSION = 8
+CACHE_SCHEMA_VERSION = 9
 RESOLUTION_CONFIGS_FIELD = "resolution_configs"  # in cache.json: resolution_config_digest of the build
 MAP_SCHEMA_VERSION = 2
 BUILDER_CONFIG_VERSION = "2026-11-16-php"
@@ -473,6 +473,7 @@ def detect_source_language(filename: str) -> Optional[str]:
 # them is never patched into a graph: it takes an incremental build.
 RESOLUTION_CONFIG_NAMES = frozenset(
     {
+        "Directory.Build.props",
         "package.json",
         ".gitignore",
         "pyproject.toml",
@@ -1537,6 +1538,16 @@ def bind_language(
             )
 
 
+def _bind_index(language, root, path_to_id, exclusions, results):
+    if language.name == "csharp":
+        if __package__:
+            from .lang.csharp.imports import BoundCSharpLanguage
+        else:
+            from lang.csharp.imports import BoundCSharpLanguage
+        return BoundCSharpLanguage.create(path_to_id, root, results)
+    return bind_language(language, root, path_to_id, exclusions)
+
+
 def graph_context(
     results: list[FileResult],
     root: str,
@@ -1549,7 +1560,7 @@ def graph_context(
 
     result_languages = {result.language for result in results}
     bound_languages = {
-        language.name: bind_language(language, root, path_to_id, exclusions)
+        language.name: _bind_index(language, root, path_to_id, exclusions, id_to_result)
         for language in LANGUAGES
         if result_languages.intersection(language.result_languages)
     }
@@ -4061,7 +4072,8 @@ def render_sexp(
             # A name with a bracket in it (the C++ call operator `operator()`) is written quoted.
             written = _fact_atom(name)
             if not bases and not deco and not methods:
-                lines.append(f"({kind_tag} {sid} {written} {line_num} :eid {eid})")
+                end = f" :end {ent['end_line']}" if ent.get("end_line") else ""
+                lines.append(f"({kind_tag} {sid} {written} {line_num} :eid {eid}{end})")
             else:
                 parts = [f"({kind_tag} {sid} {written} {line_num} :eid {eid}"]
                 if bases:
@@ -4395,6 +4407,8 @@ def _surface_digest(results: Sequence[FileResult], configs: str = "") -> str:
         digest.update(result.path.encode("utf-8") + b"\0")
         if supports_symbols(result.language):
             digest.update(repr((result.entities, result.bindings)).encode("utf-8"))
+            if result.csharp_scope:
+                digest.update(json.dumps(result.csharp_scope, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()[:32]
 
 
@@ -4402,8 +4416,9 @@ class _LazyBoundLanguages(dict):
     """Bound languages created on first need: a query whose imports are all in the walk cache never
     reads tsconfig files, packages or ignore rules."""
 
-    def __init__(self, root: str, path_to_id: Mapping[str, str]) -> None:
+    def __init__(self, root: str, path_to_id: Mapping[str, str], results: Mapping[str, FileResult]) -> None:
         super().__init__()
+        self._results = results
         self._root, self._path_to_id = root, path_to_id
 
     def __missing__(self, name: str) -> BoundLanguage:
@@ -4413,7 +4428,7 @@ class _LazyBoundLanguages(dict):
             paths=frozenset() if isinstance(git_ignore_result, GitIgnoreUnavailable) else git_ignore_result.paths,
         )
         language = next(item for item in LANGUAGES if item.name == name)
-        self[name] = bind_language(language, self._root, self._path_to_id, exclusions)
+        self[name] = _bind_index(language, self._root, self._path_to_id, exclusions, self._results)
         return self[name]
 
 
@@ -4507,7 +4522,7 @@ def use_position_lines(map_path: str, root: str, name: str) -> Result[list[str],
         return Err("module ID collision")
     path_to_id, id_to_result = index_result.value
     _sorted_nodes, path_to_sid = _path_ids([{"id": node_id, "repo": result.repo} for node_id, result in id_to_result.items()])
-    bound = _LazyBoundLanguages(root, path_to_id)
+    bound = _LazyBoundLanguages(root, path_to_id, id_to_result)
     imports: dict[str, Optional[str]] = {}
 
     def resolve_import(language: str, spec: str, source: str) -> Optional[str]:
@@ -4530,7 +4545,7 @@ def use_position_lines(map_path: str, root: str, name: str) -> Result[list[str],
 
 # C and C++: the build reads every use site of a file (an include puts every name in scope, so none can be
 # left out as unable to name another file). Filling positions takes them from the build cache.
-_FULL_WALK_LANGUAGES = frozenset({"cpp", "c"})
+_FULL_WALK_LANGUAGES = frozenset({"cpp", "c", "csharp"})
 POSITIONS_LOCK = "positions.lock"
 # A fill that left its lock behind (a killed process) stops holding others back after this many seconds.
 _POSITIONS_LOCK_SECONDS = 900
@@ -4652,7 +4667,7 @@ def write_use_positions(map_path: str, root: str) -> Result[UsePositions, str]:
     sorted_nodes, path_to_sid = _path_ids(
         [{"id": node_id, "repo": result.repo} for node_id, result in id_to_result.items()])
     if to_resolve:
-        bound = _LazyBoundLanguages(root, path_to_id)
+        bound = _LazyBoundLanguages(root, path_to_id, id_to_result)
 
         def resolve_import(language: str, spec: str, source: str) -> Optional[str]:
             key = f"{language}\0{spec}\0{source}"
@@ -4848,6 +4863,7 @@ def _serialize_file_result(result: FileResult) -> dict:
             "uses": result.uses,
             "module_loads": result.module_loads,
             "registry_calls": result.registry_calls,
+            **({"csharp_scope": result.csharp_scope} if result.csharp_scope else {}),
             "validation_evidence": result.validation_evidence,
         },
     }

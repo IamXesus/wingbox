@@ -203,6 +203,7 @@ class EntityFact:
     bases: list[str] = field(default_factory=list)
     deco: list[str] = field(default_factory=list)
     methods: list[str] = field(default_factory=list)
+    end_line: int = 0
 
 
 # Graphs written up to 0.11.0 mark a data-flow fact with this flag from a text match on the imported
@@ -965,7 +966,8 @@ class CodeGraph:
                         deco = parse_sub_list(t)
                     elif t.startswith("(:methods"):
                         methods = parse_sub_list(t)
-                ent = EntityFact(module, name, kind, line_num, bases, deco, methods)
+                end = _keywords(tokens[4:]).get("end", "")
+                ent = EntityFact(module, name, kind, line_num, bases, deco, methods, int(end) if end.isdecimal() else 0)
                 self.entities.setdefault(module, []).append(ent)
                 self.entity_by_name.setdefault(name, []).append(ent)
 
@@ -1258,7 +1260,10 @@ class CodeGraph:
         """The C and C++ classes that declare a method of this name, by file and line."""
         found = [
             entity for entities in self.entity_by_name.values() for entity in entities
-            if entity.kind == "cls" and name in entity.methods and self.module_lang(entity.module) in ("cpp", "c")
+            if name in entity.methods and (
+                (entity.kind == "cls" and self.module_lang(entity.module) in ("cpp", "c"))
+                or (entity.kind in ("cls", "ifc") and self.module_lang(entity.module) == "cs")
+            )
         ]
         return sorted(found, key=lambda entity: (entity.module, entity.line, entity.name))
 
@@ -1748,6 +1753,14 @@ def paired_headers(g: CodeGraph, module: str) -> list[str]:
     return found
 
 
+def _implemented_interfaces(g: CodeGraph, module: str) -> list[str]:
+    if g.module_lang(module) != "cs":
+        return []
+    bases = {base for entity in g.entities.get(module, ()) if entity.kind == "cls" for base in entity.bases}
+    return sorted(target for target in _collect_dep_mods(g, module)
+                  if any(e.kind == "ifc" and e.name in bases for e in g.entities.get(target, ())))
+
+
 def _impact_levels(g: CodeGraph, start: str, max_depth: int) -> list[list[tuple[str, str]]]:
     """Modules that depend on start, grouped by shortest hop distance.
 
@@ -1755,7 +1768,7 @@ def _impact_levels(g: CodeGraph, start: str, max_depth: int) -> list[list[tuple[
     at the first depth that reaches it. A C or C++ source file starts from its headers
     as well (paired_headers): their includers are at depth 1.
     """
-    paired = paired_headers(g, start)
+    paired = paired_headers(g, start) + _implemented_interfaces(g, start)
     seen: set[str] = {start, *paired}
     frontier: list[str] = [start, *paired]
     levels: list[list[tuple[str, str]]] = []
@@ -1799,7 +1812,8 @@ def _impact_rows(g: CodeGraph, start: str, max_depth: int) -> list[list[ImpactRo
     levels = _impact_levels(g, start, max_depth)
     rows: list[list[ImpactRow]] = []
     paired = paired_headers(g, start)
-    previous = [start, *paired]
+    interfaces = _implemented_interfaces(g, start)
+    previous = [start, *paired, *interfaces]
     for level in levels:
         reached: dict[str, list[tuple[str, str]]] = {}
         for through in previous:
@@ -1817,6 +1831,8 @@ def _impact_rows(g: CodeGraph, start: str, max_depth: int) -> list[list[ImpactRo
                     names = (NameRoute("use", "", used[:_IMPACT_INCLUDE_NAMES], len(used)),)
             # A file that includes the header of the asked source file, not the file itself.
             basis = "paired-header" if not rows and through in paired else _edge_basis(g, module, through, edge_type)
+            if not rows and through in interfaces:
+                basis = "implements-interface"
             level_rows.append(ImpactRow(
                 module, edge_type, through, len(reached[module]) - 1, names if edge_type == "imports" else (), basis,
             ))
@@ -2715,6 +2731,44 @@ def _candidate_rows(g: CodeGraph, definitions: list[EntityFact]) -> list[tuple[s
     return sorted(((_impact_file(g, d.module), d) for d in definitions), key=lambda row: (row[0], row[1].line, row[1].kind))
 
 
+def _csharp_overload(g: CodeGraph, target: str, definition: EntityFact, symbol: str) -> usages_forms.UsagesAnswer:
+    if __package__:
+        from .lang.csharp import overloads
+    else:
+        from lang.csharp import overloads
+
+    name, _, params = symbol[:-1].partition("(")
+    wanted = tuple(p.strip() for p in params.split(",")) if params.strip() else ()
+    source = _source_file(g, definition.module)
+    try:
+        signatures = overloads.declarations(source[0], name) if source else {}
+    except OSError:
+        signatures = {}  # No readable declaration to verify the requested signature.
+    lines = signatures.get(wanted, [])
+    if len(lines) != 1:
+        return usages_forms.UsagesMissing(target, _no_match_fact(target, []), ())
+    usages, _ = _usages_of(g, definition, name)
+    sites = []
+    previous = None
+    for usage in usages:
+        if usage.module != previous:
+            previous = usage.module
+            source = _source_file(g, usage.module)
+            try:
+                matches = overloads.matches(source[0], wanted, signatures) if source else {}
+            except OSError:
+                matches = {}  # Keep the indexed sites as unresolved calls.
+        match = matches.get((usage.line, usage.column))
+        if match is not False:
+            kind = usage.kind if match or not usage.line else "unresolved-call"
+            sites.append(usages_forms.Site(usage.file, usage.line, usage.column, kind))
+    return usages_forms.UsagesFound(
+        symbol, "method", f"method of {definition.name}", _impact_file(g, definition.module), lines[0], tuple(sites),
+        sum(s.kind == "unresolved-call" for s in sites),
+        g._uses_gap or ("positions-pending" if any(u.pending for u in usages) else ""),
+    )
+
+
 def usages_answer(g: CodeGraph, target: str) -> usages_forms.UsagesAnswer:
     """Every place that uses one symbol, complete; the candidates when a bare name has several definitions.
 
@@ -2733,6 +2787,11 @@ def usages_answer(g: CodeGraph, target: str) -> usages_forms.UsagesAnswer:
         definitions = declaring or definitions
     # A bare name that C or C++ classes declare as a method: each class is a candidate, `Class.name`.
     classes = g.classes_with_method(symbol) if "::" not in target and "." not in symbol else []
+    if classes and not definitions and all(g.module_lang(c.module) == "cs" for c in classes):
+        contracts = [c for c in classes if c.kind == "ifc"]
+        if len(contracts) == 1 and all(c == contracts[0] or contracts[0].module in _implemented_interfaces(g, c.module)
+                                       for c in classes):
+            classes = contracts
     if not definitions and len(classes) == 1:
         return usages_answer(g, f"{_impact_file(g, classes[0].module)}::{classes[0].name}.{symbol}")
     if not definitions and not classes:
@@ -2748,6 +2807,8 @@ def usages_answer(g: CodeGraph, target: str) -> usages_forms.UsagesAnswer:
             for c in classes
         ))
     definition = one or definitions[0]
+    if g.module_lang(definition.module) == "cs" and "." in symbol and symbol.endswith(")") and "(" in symbol:
+        return _csharp_overload(g, target, definition, symbol)
     together = definitions if one is not None else _function_parts(g, definition, symbol)
     usages, unresolved = _usages_together(g, together, symbol) if len(together) > 1 else _usages_of(g, definition, symbol)
     method = "." in symbol
@@ -2756,7 +2817,8 @@ def usages_answer(g: CodeGraph, target: str) -> usages_forms.UsagesAnswer:
         "method" if method else definition.kind,
         f"method of {symbol.split('.', 1)[0]}" if method else _KIND_WORDS.get(definition.kind, definition.kind),
         _impact_file(g, definition.module),
-        definition.line,
+        next((e.line for e in g.entities.get(definition.module, ()) if e.kind == "fn" and e.name == symbol),
+             definition.line) if method and g.module_lang(definition.module) == "cs" else definition.line,
         tuple(usages_forms.Site(usage.file, usage.line, usage.column, usage.kind) for usage in usages),
         unresolved,
         g._uses_gap or ("positions-pending" if any(usage.pending for usage in usages) else ""),
@@ -5270,7 +5332,7 @@ def cmd_source(g: CodeGraph, target: str, first: Optional[int] = None, last: Opt
     start, end = 1, total
     if entity is not None:
         later = sorted(e.line for e in g.entities.get(module, []) if e.line > entity.line)
-        start, end = entity.line, (later[0] - 1 if later else total)
+        start, end = entity.line, entity.end_line or (later[0] - 1 if later else total)
     if first is not None:
         start = first
     if last is not None:
@@ -5630,7 +5692,8 @@ def _diff_functions(
         for start, end in ranges:
             for idx, (mod, ent) in enumerate(sorted_ents):
                 last = idx + 1 == len(sorted_ents)
-                if end >= ent.line and (last or start < sorted_ents[idx + 1][1].line):
+                overlaps = start <= ent.end_line if ent.end_line else last or start < sorted_ents[idx + 1][1].line
+                if end >= ent.line and overlaps:
                     qid = f"{mod}::{ent.name}"
                     if qid not in named:
                         named.add(qid)
@@ -6509,6 +6572,11 @@ def _answer(raw_args: list[str], form: str, form_error: Optional[str], graph_sta
     g = CodeGraph()
     focus = _load_focus(args)
     load_result = g.load(sexp_path, explicit_root, focus=focus)
+    if isinstance(load_result, MapLoadOk) and focus and args[0] == "usages":
+        # A focused read skips import edges needed to pair a contract with its implementations.
+        owners = [c for c in g.classes_with_method(focus) if g.module_lang(c.module) == "cs"]
+        if len(owners) > 1 and any(c.kind == "ifc" for c in owners):
+            load_result = g.load(sexp_path, explicit_root)
     if isinstance(load_result, MapLoadOk) and focus is not None and args[0] == "entity" \
             and not g.definitions_named(next(argument for argument in args[1:] if argument != "--positions")):
         # No name is spelled as asked: `entity` then matches names by pattern, the letter case ignored

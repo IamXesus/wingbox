@@ -105,6 +105,8 @@ def layer_folders(
         segments = f.split("/")[:-1]
         inside = False
         for segment in segments:
+            if style.id == "onion-clean" and f.endswith(".cs") and segment.casefold() == "interfaces":
+                continue
             if routing and not inside and normalise(segment) in routing:
                 roots[segment] = roots.get(segment, 0) + 1
                 inside = True

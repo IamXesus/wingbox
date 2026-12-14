@@ -1653,6 +1653,7 @@ anything.
 | A few lines in place of a list of hundreds of dependents | `impact path/to/file.h --summary` |
 | What the changes of the working tree or of a branch reach | `impact --diff`, `impact --diff main --only tests` |
 | Find every use of one symbol | `usages path/to/file.py::create_order` |
+| Narrow C# calls by fixed signature (without a signature, list all overloads) | `usages 'IService.GetPrice(int)'` |
 | Measure blast radius as a tree | `rdeps path/to/module 2` |
 | Find a class, module, interface, enum, or type | `find_type OrderService` |
 | Find a function or method | `find_function createOrder` |
@@ -1750,7 +1751,7 @@ when the graph is outside the current directory and its parents.
 | Python | Modules, imports, modules loaded through `importlib` (literal names, and names read from a JSON, YAML or TOML file beside the loader), classes, functions, methods, inheritance, and references |
 | TypeScript, TSX and JavaScript | Imports, re-exports, classes, interfaces, functions, types, decorators, aliases, and references |
 | Rust | Cargo crates and targets (libraries, binaries, tests, examples, `build.rs`), modules (`#[path]`, inline modules), `use` dependencies (through module facades to the file that defines the item, and from `Type::member` to the file of the `impl` block that defines the member), structs, traits, enums, functions, implementations, and methods |
-| C# | Namespaces, types, interfaces, records, enums, methods, attributes, inheritance, and local type dependencies |
+| C# | Namespaces, types, interfaces, records, enums, methods and call positions, nested types, attributes, inheritance, local type and extension dependencies, and interface-based impact |
 | Java | Packages, imports, classes, interfaces, records, enums, methods, annotations, inheritance, and local type dependencies |
 | Go | Modules, packages, imports, structs, interfaces, functions, constants, variables, receiver methods, and local package dependencies |
 | Ruby and Rails | Ruby classes, modules, instance and singleton methods, inheritance, requires, Zeitwerk constants, concerns, associations, callbacks, jobs, mailers, and impacted specs |

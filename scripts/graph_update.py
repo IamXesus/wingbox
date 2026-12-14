@@ -29,7 +29,7 @@ The result is the graph a build of the same tree publishes, byte for byte. It
 does not apply (NotApplicable, the caller runs an incremental build) when the
 store does not match the published graph, when a resolution config changed
 (package.json, tsconfig*.json, pyproject.toml, .gitignore, ...), when a
-changed source is not Python or TypeScript/JavaScript (the other languages
+changed source is not Python, TypeScript/JavaScript or a C# body edit (the other languages
 read the contents of other files to resolve imports), when a changed file is
 one the build left out of the graph or cannot be parsed now (the build writes
 the record of such files), when module IDs of
@@ -55,7 +55,7 @@ else:
     import build_code_graph as builder
     from git_ignore import GitIgnoreUnavailable, git_ignored_among
 
-PARTIAL_LANGUAGES = frozenset({"python", "typescript"})
+PARTIAL_LANGUAGES = frozenset({"python", "typescript", "csharp"})
 MAX_CHANGED_FILES = 200
 MAX_AFFECTED_SHARE = 0.25
 MIN_AFFECTED_LIMIT = 100  # a small project is always patched
@@ -372,6 +372,8 @@ def update_graph(root: str, changed: list[str], fragments_path: str, jobs: int =
     if not classified.modified and not created and not classified.deleted:
         return Updated(0, 0, len(cached), time.monotonic() - started)
 
+    if any(path.endswith(".cs") for path in created + classified.deleted):
+        return NotApplicable("C# declaration set changed")
     new_by_path = dict(cached)
     for path in classified.deleted:
         del new_by_path[path]
@@ -385,6 +387,14 @@ def update_graph(root: str, changed: list[str], fragments_path: str, jobs: int =
         parsed = builder.parse_source((path, language.name, repo, root))
         if isinstance(parsed, builder.UnparsedFile):
             return NotApplicable(f"{os.path.relpath(path, root)} cannot be parsed ({parsed.reason}: {parsed.detail})")
+        if parsed.language == "csharp":
+            if old is None or not old.csharp_scope:
+                return NotApplicable("C# scope not cached")
+            for key in ("declared", "extensions", "global_usings"):
+                if json.dumps(old.csharp_scope[key]) != json.dumps(parsed.csharp_scope[key]):
+                    return NotApplicable("C# project bindings changed")
+            if old.entities != parsed.entities or old.imports != parsed.imports:
+                return NotApplicable("C# declarations or imports changed")
         new_by_path[path] = parsed
     if {result.language for result in new_by_path.values()} != {result.language for result in cached.values()}:
         return NotApplicable("the set of languages changed")

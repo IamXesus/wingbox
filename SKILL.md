@@ -171,7 +171,7 @@ its command table also includes the MCP setup row.
 | `boundary <id>` | Files to read for a change | `boundary operatives.service` |
 | `boundary <id> --files-only` | File paths only (compact) | `boundary operatives.service --files-only` |
 | `entity <Name> [--positions]` | Find definitions + the modules that use them; `--positions`: every use with line and column | `entity DrivePath --positions` |
-| `usages <symbol>` | Every use of one symbol (`Name`, `<file>::Name`, `<file>::Class.method`) through re-exports and aliases, by file, `line:col` and kind (import, re-export, call, type, extends, reference; `unresolved-call` for a method call whose receiver type is not in sight); a name defined in several files lists the candidates | `usages src/billing/invoice.ts::Invoice` |
+| `usages <symbol>` | Every use of one symbol (`Name`, `<file>::Name`, `<file>::Class.method`) through re-exports and aliases, by file, `line:col` and kind (import, re-export, call, type, extends, reference; `unresolved-call` for a method call whose receiver type is not in sight); a name defined in several files lists the candidates. For C# use `usages 'IService.GetPrice(int)'` to narrow by signature | `usages src/billing/invoice.ts::Invoice` |
 | `deps <id> [depth]` | Outgoing dependency tree | `deps operatives.service 3` |
 | `rdeps <id> [depth]` | Blast radius (who depends on this) | `rdeps drive_schema 2` |
 | `impact <file\|id> [<file\|id> ...] [depth] [--only tests] [--summary]`, `impact --diff [ref]` | Blast radius of each file asked, one answer per file in the order given: dependents by shortest depth, each with the reason it is listed (the import, the item names, the file it is reached through) + files to read first; a last argument that is a number is the depth; with several files the answer opens with `(graph :built ... :files N :stale N)`; a file that is not in the graph gives `(error no-match ...)` in its place and exit status 1; ends with the advice that concerns the file. `--only tests` keeps the test files (the tests to run) and, where the CMake files state targets and tests, adds `(affected-targets <file> <target> ...)` and `(affected-tests <file> <test> ...)`, and `(unread-targets <file> <target> ...)` for the targets whose source list was not all read; `--summary` answers in a few lines for a file with hundreds of dependents: `(impact-summary <file> :direct N :total M ...)` with the counts by depth and kind, the folders, twenty files to look at first and the command of the complete list; `--diff [ref]` answers for the files a diff changes (default: the working tree against `HEAD`) and adds `(changed <file>::<name> :line N :used-by (...))` per changed function; a C or C++ source file is answered through its header, rows marked `:basis paired-header` | `impact src/billing/invoice.service.ts src/billing/tax.ts 2`, `impact --diff --only tests` |
@@ -490,7 +490,16 @@ compiler searches (the own namespace, the usings written in it, each enclosing
 namespace, the global namespace, then the usings of the file and the `global
 using` directives of its project folder), a type declared `partial` in several
 files of one project links each of them, and a name that two namespaces of one
-step declare stays unlinked. Java indexing follows packages, explicit imports,
+step declare stays unlinked. Wingbox reads unconditional project and props
+usings without running MSBuild. Extension edges and `implements-interface`
+impact are static candidates, not evidence of runtime dispatch. `usages
+IService.GetPrice` groups overloads. A quoted fixed signature (default,
+`--json` or `--human`) reads the declaration and candidate files, comparing
+argument counts and simple literals. Uncertain calls are `unresolved-call`;
+use the grouped form for generic, optional or variadic methods. This is not
+compiler overload resolution.
+
+Java indexing follows packages, explicit imports,
 and referenced wildcard types, also a class used only through static members,
 `::` or `@`, and the default package. Unused namespace or wildcard imports do
 not create guessed edges. Go indexing resolves local module imports to the

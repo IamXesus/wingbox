@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from tree_sitter import Language as _TreeSitterLanguage
     from tree_sitter import Node
 
-from ..interface import Entity, FileResult, ImportedName
+from ..interface import Entity, FileResult, ImportedName, UsePayload
 from ..purpose import infer_purpose
 from ..source import add_import_line, detect_naming, file_hash
 from ..treesitter import node_text, unique_strings, walk_named
@@ -72,6 +72,8 @@ class CSharpFileScope:
     global_usings: tuple[str, ...]
     explicit: frozenset[str]
     referenced: frozenset[str]
+    extensions: tuple[tuple[str, str, str], ...]
+    calls: frozenset[tuple[str, str]]
 
 
 def _simple_type_name(node: Node) -> str:
@@ -113,6 +115,10 @@ def _declarations(
                 yield from _declarations(body, namespace)
         elif child.type in _TYPE_NODES:
             yield file_namespace, child
+            body = child.child_by_field_name("body")
+            if body is not None:
+                owner = node_text(child.child_by_field_name("name"))
+                yield from _declarations(body, _join_namespace(file_namespace, owner))
 
 
 def declared_csharp_types(content: str) -> tuple[str, ...]:
@@ -244,8 +250,82 @@ def _namespace_chain(namespace: str) -> list[str]:
     return [*chain, ""]
 
 
+def _extensions(root: Node) -> Iterator[tuple[str, str, str]]:
+    for namespace, owner in _declarations(root):
+        body = owner.child_by_field_name("body")
+        if body is None:
+            continue
+        for method in body.named_children:
+            if method.type != "method_declaration":
+                continue
+            params = method.child_by_field_name("parameters")
+            first = next((p for p in params.named_children if p.type == "parameter"), None) if params else None
+            if first and any(node_text(m) == "this" for m in first.named_children if m.type == "modifier"):
+                yield namespace, node_text(method.child_by_field_name("name")), node_text(first.child_by_field_name("type"))
+
+
+def _calls(root: Node) -> Iterator[tuple[Node, Node, str]]:
+    types: dict[tuple[int, str], str] = {}
+    moq = any(using.target == "Moq" for using in _usings(root))
+    for node in walk_named(root):
+        if node.type not in ("parameter", "variable_declarator", "property_declaration"):
+            continue
+        declaration = node.parent if node.type == "variable_declarator" else node
+        scope = declaration.parent
+        while scope and scope.type not in _TYPE_NODES and scope.type not in ("block", "method_declaration", "constructor_declaration"):
+            scope = scope.parent
+        if scope:
+            name = node_text(node.child_by_field_name("name"))
+            types[scope.id, name] = node_text(declaration.child_by_field_name("type")).rstrip("?")
+    for node in walk_named(root):
+        if node.type != "invocation_expression":
+            continue
+        fn = node.child_by_field_name("function")
+        if not fn or fn.type != "member_access_expression":
+            continue
+        receiver = fn.child_by_field_name("expression")
+        method = fn.child_by_field_name("name")
+        if receiver is None or method is None:
+            continue
+        name = node_text(receiver).removeprefix("this.")
+        scope = node.parent
+        while scope and (scope.id, name) not in types:
+            scope = scope.parent
+        owner = types[scope.id, name] if scope else name if name[:1].isupper() else ""
+        if moq and node_text(method) in ("Setup", "Verify") and owner.startswith("Mock<"):
+            arguments = node.child_by_field_name("arguments")
+            if arguments and arguments.named_children:
+                for expr in arguments.named_children[0].named_children:
+                    if expr.type == "lambda_expression":
+                        parameter = node_text(expr.child_by_field_name("parameters"))
+                        types[expr.id, parameter] = owner[5:-1]
+        yield receiver, method, owner.split("<")[0] if owner != "var" else ""
+
+
+def _at(node: Node) -> list[int]:
+    return [node.start_point[0] + 1, node.start_point[1] + 1]
+
+
+def csharp_use_positions(root: Node) -> list[UsePayload]:
+    uses: list[UsePayload] = []
+    for node, name in _type_references(root):
+        token = node.child_by_field_name("name") or node
+        kind = "extends" if node.parent.type == "base_list" else "type"
+        uses.append({"path": [name], "at": [_at(token)], "kind": kind})
+    for receiver, method, owner in _calls(root):
+        uses.append({"path": [owner] if owner else [], "at": [_at(receiver), _at(method)] if owner else [_at(method)],
+                     "member": node_text(method).split("<")[0], "kind": "call"})
+    return uses
+
+
 def csharp_file_scope(content: str) -> CSharpFileScope:
-    root = Parser(_CSHARP_LANGUAGE).parse(content.encode("utf-8")).root_node
+    from tree_sitter import Parser
+
+    root = Parser(_csharp_language()).parse(content.encode("utf-8")).root_node
+    return _scope(root, csharp_use_positions(root))
+
+
+def _scope(root: Node, uses: list[UsePayload]) -> CSharpFileScope:
     declarations = [
         (namespace, name, _is_partial(node))
         for namespace, node in _declarations(root)
@@ -264,6 +344,8 @@ def csharp_file_scope(content: str) -> CSharpFileScope:
     else:
         levels = [tuple(dict.fromkeys(name for chain in chains for name in chain)), inner, outer]
     return CSharpFileScope(
+        extensions=tuple(_extensions(root)),
+        calls=frozenset((u["member"], u["path"][0] if u["path"] else "") for u in uses if u.get("member")),
         declared=tuple(
             (f"{namespace}.{name}" if namespace else name, partial)
             for namespace, name, partial in declarations
@@ -272,18 +354,42 @@ def csharp_file_scope(content: str) -> CSharpFileScope:
         ordered=ordered,
         global_usings=tuple(unique_strings(using.target for using in plain if using.is_global)),
         explicit=frozenset(using.target for using in usings if using.alias is not None or using.is_static),
-        referenced=frozenset(_referenced_type_names(root)) - {name for _namespace, name, _partial in declarations},
+        referenced=frozenset(u["path"][0] for u in uses if not u.get("member")) - {name for _, name, _ in declarations},
     )
+
+
+def _type_references(root: Node) -> Iterator[tuple[Node, str]]:
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node.type in ("using_directive", "file_scoped_namespace_declaration"):
+            continue
+        if node.type == "namespace_declaration":
+            body = node.child_by_field_name("body")
+            if body:
+                pending.append(body)
+            continue
+        if node.type in ("qualified_name", "alias_qualified_name"):
+            yield node, re.sub(r"<.*?>|\s+", "", node_text(node)).removeprefix("global::")
+            pending.extend(n for n in walk_named(node) if n.type == "type_argument_list")
+            continue
+        if node.type == "identifier":
+            parent = node.parent
+            if parent.type == "generic_name":
+                node, parent = parent, parent.parent
+            if parent.child_by_field_name("name") == node and parent.type != "attribute":
+                continue
+            if parent.type == "invocation_expression" or parent.type == "variable_declarator":
+                continue
+            value = node_text(node).split("<")[0]
+            if value and value[0].isupper():
+                yield node, value
+            continue
+        pending.extend(reversed(node.named_children))
 
 
 def _referenced_type_names(root: Node) -> list[str]:
-    return unique_strings(
-        value
-        for node in walk_named(root)
-        if node.type == "identifier"
-        if (value := node_text(node))
-        if value[0].isupper()
-    )
+    return unique_strings(value for _, value in _type_references(root))
 
 
 def parse_csharp_treesitter(
@@ -352,6 +458,15 @@ def parse_csharp_treesitter(
             ))
 
     entity_payloads = [entity.to_dict() for entity in entities]
+    for entity, node in entity_nodes:
+        body = node.child_by_field_name("body")
+        if body is None:
+            continue
+        for method in body.named_children:
+            if method.type == "method_declaration":
+                name = node_text(method.child_by_field_name("name"))
+                entity_payloads.append({"name": f"{entity.name}.{name}", "kind": "function",
+                                        "line": method.start_point[0] + 1, "end_line": method.end_point[0] + 1})
     exports_abstract = [
         entity.name
         for entity, node in entity_nodes
@@ -370,7 +485,10 @@ def parse_csharp_treesitter(
         frozenset(using.target for using in usings if using.alias is None and not using.is_static),
         {using.alias: using.target for using in usings if using.alias is not None},
     )
+    uses = csharp_use_positions(root)
+    scope = _scope(root, uses)
     return FileResult(
+        csharp_scope={key: sorted(value) if isinstance(value, frozenset) else value for key, value in vars(scope).items()},
         path=path,
         language="csharp",
         repo=repo,
@@ -384,6 +502,7 @@ def parse_csharp_treesitter(
         naming_convention=detect_naming(path),
         has_validation=bool(validation),
         entities=entity_payloads,
+        uses=uses,
         imported_names=[item.to_dict() for item in imported_names],
         exported_names=[entity.name for entity in entities],
         import_lines=import_lines,

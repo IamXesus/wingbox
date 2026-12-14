@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Mapping
 
@@ -42,6 +44,47 @@ def _project_folders(paths: list[str], root: str) -> dict[str, str]:
     return projects
 
 
+def _project_usings(folder: str, root: str) -> list[str]:
+    if not folder:
+        return []
+    project = Path(folder)
+    files = sorted(project.glob("*.csproj"))
+    for parent in (project, *project.parents):
+        props = parent / "Directory.Build.props"
+        if props.is_file():
+            files.append(props)
+            break
+        if not root or parent == Path(root):
+            break
+    names = []
+    web = implicit = False
+    for path in reversed(files):
+        if path.is_symlink():
+            continue
+        try:
+            tree = ET.parse(path)
+        except (OSError, ET.ParseError) as error:
+            print(f"[code-graph] Cannot read {path}: {error}", file=sys.stderr)
+            continue
+        if path.suffix == ".csproj":
+            web = tree.getroot().get("Sdk") == "Microsoft.NET.Sdk.Web"
+        for group in tree.findall("{*}PropertyGroup"):
+            if not group.get("Condition"):
+                for item in group.findall("{*}ImplicitUsings"):
+                    if not item.get("Condition"):
+                        implicit = (item.text or "").strip().lower() in ("enable", "true")
+        for group in tree.findall("{*}ItemGroup"):
+            if group.get("Condition"):
+                continue
+            for item in group.findall("{*}Using"):
+                namespace = item.get("Include", "").strip()
+                if namespace and not any(item.get(k) for k in ("Condition", "Alias", "Static")):
+                    names.append(namespace)
+    if web and implicit:
+        names.append("Microsoft.Extensions.DependencyInjection")
+    return names
+
+
 @dataclass(frozen=True)
 class BoundCSharpLanguage:
     # full type name -> (node id, every declaration of the file is `partial`, project folder) per declaring file
@@ -53,13 +96,19 @@ class BoundCSharpLanguage:
     namespaces: Mapping[str, frozenset[str]]   # path -> the namespaces searched for its simple names
     explicit: Mapping[str, frozenset[str]]   # path -> the targets of its alias and static usings
 
+    extensions: Mapping[str, set[str]]
+
     @classmethod
-    def create(cls, path_to_id: Mapping[str, str], root: str = "") -> BoundCSharpLanguage:
+    def create(cls, path_to_id: Mapping[str, str], root: str = "",
+               results: Mapping[str, FileResult] | None = None) -> BoundCSharpLanguage:
         from .parser import CSharpFileScope, csharp_file_scope
 
         scopes: dict[str, CSharpFileScope] = {}
         for path in sorted(path_to_id):
             if not path.endswith(".cs"):
+                continue
+            if results and (data := results[path_to_id[path]].csharp_scope):
+                scopes[path] = CSharpFileScope(**data)
                 continue
             try:
                 with open(path, "r", encoding="utf-8-sig", errors="replace") as source:
@@ -73,8 +122,12 @@ class BoundCSharpLanguage:
         projects = _project_folders(list(scopes), root)
         declared: dict[str, dict[str, tuple[bool, str]]] = {}
         simple_names: dict[str, set[str]] = {}
-        global_usings: dict[str, list[str]] = {}
+        global_usings = {folder: _project_usings(folder, root) for folder in set(projects.values())}
+        methods: dict[str, list[tuple[str, str, str]]] = {}
+        extensions: dict[str, set[str]] = {}
         for path, scope in scopes.items():
+            for namespace, method, receiver in scope.extensions:
+                methods.setdefault(method, []).append((namespace, receiver, path_to_id[path]))
             for full_name, partial in scope.declared:
                 by_file = declared.setdefault(full_name, {})
                 was_partial = by_file.get(path_to_id[path], (True, ""))[0]
@@ -89,12 +142,20 @@ class BoundCSharpLanguage:
             levels = [*scope.levels, tuple(global_usings.get(projects[path], ()))]
             namespaces[path] = frozenset(namespace for level in levels for namespace in level)
             bound: dict[str, tuple[str, ...]] = {}
-            for name in scope.referenced & simple_names.keys():
+            for method, receiver in scope.calls:
+                candidates = {target for ns, expected, target in methods.get(method, ())
+                              if ns in namespaces[path] and (not receiver or expected == receiver)}
+                if len(candidates) == 1:
+                    extensions.setdefault(path, set()).update(candidates)
+            for name in scope.referenced:
+                possible = simple_names.get(name.rpartition(".")[2], set())
+                if not possible:
+                    continue
                 matches = [
                     sorted({
                         full_name
                         for namespace in level
-                        if (full_name := f"{namespace}.{name}" if namespace else name) in simple_names[name]
+                        if (full_name := f"{namespace}.{name}" if namespace else name) in possible
                     })
                     for level in levels
                 ]
@@ -114,6 +175,7 @@ class BoundCSharpLanguage:
             bindings,
             namespaces,
             {path: scope.explicit for path, scope in scopes.items()},
+            extensions,
         )
 
     def _targets(self, full_name: str, project: str) -> tuple[str, ...]:
@@ -152,6 +214,11 @@ class BoundCSharpLanguage:
         return ()
 
     def resolve_import(self, import_name: str, source_path: str) -> str | None:
+        names = self.bindings.get(source_path, {}).get(import_name)
+        if names is not None:
+            if len(names) != 1:
+                return None
+            import_name = names[0]
         targets = self._resolve(import_name, source_path)
         return targets[0] if targets else None
 
@@ -160,7 +227,7 @@ class BoundCSharpLanguage:
         enclosing or the global namespace, one a global using of the project brings in, and every file of a
         partial type."""
         project = self.projects.get(result.path, "")
-        found: set[str] = set()
+        found = set(self.extensions.get(result.path, ()))
         for bound in self.bindings.get(result.path, {}).values():
             for full_name in bound:
                 found.update(self._targets(full_name, project))

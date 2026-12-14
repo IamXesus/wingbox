@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- C#: index nested types, method ranges, call sites and visible extension dependencies. Read project usings, report interface consumers in `impact`, narrow `usages` by fixed signature and refresh safe body edits incrementally.
+
+### Fixes
+
+- Skip namespace and member names as type dependencies. Do not treat C# `Interfaces` folders as presentation in onion-clean projects or repeat the same boundary violation.
+
 ## 0.20.0 - 2026-12-12
 
 ### Changes
