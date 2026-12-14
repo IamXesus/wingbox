@@ -129,11 +129,11 @@ class GuideTextTest(unittest.TestCase):
         self.assertNotIn("macOS and Linux.", line)
 
     def test_the_limits_page_names_every_language_with_use_positions(self) -> None:
-        """/* REQ-DOC-013: the row "Use positions outside ..." of docs/assurance/known-limits.md and the sentence of the README on use positions name the languages whose parser has a use-position walk (`<family>_use_positions` in scripts/lang: Python, TypeScript with JavaScript, Rust, and C and C++ through the cpp parser), and no other. */"""
+        """/* REQ-DOC-013: the row "Use positions outside ..." of docs/assurance/known-limits.md and the sentence of the README on use positions name the languages whose parser has a use-position walk (`<family>_use_positions` in scripts/lang: Python, TypeScript with JavaScript, Rust, C and C++ through the cpp parser, and C#), and no other. */"""
         families = sorted(path.parent.name for path in (REPO / "scripts" / "lang").glob("*/parser.py")
                           if re.search(rf"^def {path.parent.name}_use_positions\(", path.read_text(encoding="utf-8"), re.M))
-        self.assertEqual(["cpp", "python", "rust", "typescript"], families)
-        wanted = "Python, TypeScript, JavaScript, Rust, C and C++"
+        self.assertEqual(["cpp", "csharp", "python", "rust", "typescript"], families)
+        wanted = "Python, TypeScript, JavaScript, Rust, C, C++ and C#"
         limits = (REPO / "docs" / "assurance" / "known-limits.md").read_text(encoding="utf-8")
         row = next(line for line in limits.splitlines() if line.startswith("| Use positions outside "))
         self.assertTrue(row.startswith(f"| Use positions outside {wanted} |"), row[:120])

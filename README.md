@@ -611,7 +611,7 @@ at once. A file that uses the symbol under another name (an alias, a
 re-export) does not hold the name: such an answer lists it without a position
 and says `:incomplete positions-pending`. `WINGBOX_POSITIONS_FILL=0` leaves that process out: every `usages`
 then reads the files that hold its name; `=1` takes that way in a small
-repository too. Python, TypeScript, JavaScript, Rust, C and C++
+repository too. Python, TypeScript, JavaScript, Rust, C, C++ and C#
 have use positions; in other languages `usages` names the files that
 reference the symbol.
 ### Architecture commands, with examples from immich (server)
